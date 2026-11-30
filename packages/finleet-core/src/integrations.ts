@@ -251,35 +251,47 @@ const responseUsage = (body: unknown): { inputTokens: number; outputTokens: numb
   return { inputTokens, outputTokens };
 };
 
-const parseStreamingResponse = (source: string): { text: string; functionCalls: readonly { callId: string; name: string; arguments: unknown }[]; usage: { inputTokens: number; outputTokens: number } } | undefined => {
+const invalidResponse = (detail: string): Error => new Error(`OPENAI_RESPONSES_RESPONSE_INVALID: ${safeDiagnostic(detail).slice(0, 400)}`);
+
+const responseError = (body: unknown, fallback: string): Error => {
+  const error = record(body) && record(body.error) ? body.error : body;
+  const details = record(error) ? [error.code, error.message].filter((value): value is string => typeof value === "string" && value.length > 0) : [];
+  return invalidResponse([fallback, ...details].join(": "));
+};
+
+const parseStreamingResponse = (source: string): { text: string; functionCalls: readonly { callId: string; name: string; arguments: unknown }[]; usage: { inputTokens: number; outputTokens: number } } => {
   const events: unknown[] = [];
   for (const line of source.split(/\r?\n/)) {
     if (!line.startsWith("data:")) continue;
     const payload = line.slice(5).trim();
     if (payload === "[DONE]") continue;
-    try { events.push(JSON.parse(payload) as unknown); } catch { return undefined; }
+    try { events.push(JSON.parse(payload) as unknown); } catch { throw invalidResponse("Malformed streaming event"); }
   }
-  if (events.length === 0) return undefined;
+  if (events.length === 0) throw invalidResponse("No streaming events received");
   let text = ""; let completed: Record<string, unknown> | undefined; let terminal = ""; const functionCalls: { callId: string; name: string; arguments: unknown }[] = [];
   for (const event of events) {
-    if (!record(event)) return undefined;
+    if (!record(event)) throw invalidResponse("Malformed streaming event");
     terminal = typeof event.type === "string" ? event.type : "";
-    if (event.type === "response.failed" || event.type === "response.incomplete") return undefined;
+    if (event.type === "error") throw responseError(event, "Provider streaming error");
+    if (event.type === "response.failed") throw responseError(event.response, "Provider response failed");
+    if (event.type === "response.incomplete") {
+      const reason = record(event.response) && record(event.response.incomplete_details) ? event.response.incomplete_details.reason : undefined;
+      throw invalidResponse(`Provider response incomplete${typeof reason === "string" ? `: ${reason}` : ""}`);
+    }
     if (event.type === "response.output_text.delta" && typeof event.delta === "string") text += event.delta;
     if (event.type === "response.completed" && record(event.response)) completed = event.response;
     if (event.type === "response.output_item.done" && record(event.item) && event.item.type === "function_call" && typeof event.item.call_id === "string" && typeof event.item.name === "string") functionCalls.push({ callId: event.item.call_id, name: event.item.name, arguments: parseToolArguments(event.item.arguments) });
   }
-  if (completed === undefined || terminal !== "response.completed") return undefined;
+  if (completed === undefined || terminal !== "response.completed") throw invalidResponse("Stream ended without a completed response");
   if (text.length === 0) text = responseText(completed) ?? "";
   return { text, functionCalls, usage: responseUsage(completed) };
 };
 
 export class OpenAIResponsesProvider implements Provider {
   readonly providerId = "openai-responses";
-  readonly modelId = "gpt-5.6-luna";
   readonly mode = "deferred" as const;
   #token: string;
-  constructor(token: string, private readonly fetch: OpenAiFetch, private readonly oauth?: { accountId: string }) { this.#token = token; }
+  constructor(token: string, private readonly fetch: OpenAiFetch, private readonly oauth?: { accountId: string }, readonly modelId = "gpt-5.6-luna", private readonly reasoningEffort?: string) { this.#token = token; }
   private static httpFailure(response: OpenAiFetchResponse, body: unknown): Error {
     const error = record(body) && record(body.error) ? body.error : undefined;
     const code = error !== undefined && typeof error.code === "string" ? safeDiagnostic(error.code) : undefined;
@@ -299,7 +311,7 @@ export class OpenAIResponsesProvider implements Provider {
       const init: Parameters<OpenAiFetch>[1] = {
         method: "POST",
         headers,
-          body: JSON.stringify({ model: this.modelId, input: codexInput(request.messages), tools: request.tools.map((tool) => ({ type: "function", name: tool.name, description: tool.description, parameters: tool.inputSchema })), ...(oauth ? { instructions: request.system || "You are Codex, a coding assistant.", store: false, stream: true } : { instructions: request.system, reasoning: { effort: "high" } }) }),
+          body: JSON.stringify({ model: this.modelId, input: codexInput(request.messages), tools: request.tools.map((tool) => ({ type: "function", name: tool.name, description: tool.description, parameters: tool.inputSchema })), ...(oauth ? { instructions: request.system || "You are Codex, a coding assistant.", store: false, stream: true } : { instructions: request.system }), ...(this.reasoningEffort === undefined ? {} : { reasoning: { effort: this.reasoningEffort } }) }),
       };
       response = await this.fetch(url, request.signal === undefined ? init : { ...init, signal: request.signal });
     } catch { throw new Error("OPENAI_RESPONSES_REQUEST_FAILED"); }
@@ -308,13 +320,15 @@ export class OpenAIResponsesProvider implements Provider {
       try { body = await response.json(); } catch (cause) { body = cause instanceof Error ? { error: { message: cause.message } } : undefined; }
       throw OpenAIResponsesProvider.httpFailure(response, body);
     }
-    let body: unknown; let streamed: ReturnType<typeof parseStreamingResponse>;
+    let body: unknown; let streamed: ReturnType<typeof parseStreamingResponse> | undefined;
     if (this.oauth !== undefined && response.text !== undefined) {
-      try { streamed = parseStreamingResponse(await response.text()); } catch { throw new Error("OPENAI_RESPONSES_RESPONSE_INVALID"); }
-      if (streamed === undefined) throw new Error("OPENAI_RESPONSES_RESPONSE_INVALID");
+      let source: string;
+      try { source = await response.text(); } catch { throw invalidResponse("Unable to read streaming response"); }
+      streamed = parseStreamingResponse(source);
       body = undefined;
     } else {
-      try { body = await response.json(); } catch { throw new Error("OPENAI_RESPONSES_RESPONSE_INVALID"); }
+      try { body = await response.json(); } catch { throw invalidResponse("Malformed JSON response"); }
+      if (record(body) && (body.status === "failed" || record(body.error))) throw responseError(body, "Provider response failed");
     }
     if (streamed !== undefined) {
       if (streamed.text.length > 0) yield { type: "text", text: streamed.text };
@@ -327,21 +341,21 @@ export class OpenAIResponsesProvider implements Provider {
     if (text !== undefined) yield { type: "text", text };
     const functionCalls = outputs.filter(functionCall);
     for (const output of functionCalls) yield { type: "provider_tool_call", callId: output.call_id, name: output.name, arguments: parseToolArguments(output.arguments), execution: toolExecution(request, output.name) };
-    if (text === undefined && outputs.length === 0) throw new Error("OPENAI_RESPONSES_RESPONSE_INVALID");
+    if (text === undefined && outputs.length === 0) throw invalidResponse("Response contains no output");
     yield { type: "finished", finishReason: functionCalls.length > 0 ? "tool-calls" : "stop", usage: responseUsage(body) };
   }
 }
 
 export class OpenAIResponsesResolver {
   constructor(private readonly environment: Environment, private readonly fetch: OpenAiFetch, private readonly oauthFetch: OAuthFetch, private readonly authFile?: string) {}
-  async resolve(): Promise<Result<OpenAIResponsesProvider>> {
+  async resolve(modelId: string, reasoningEffort?: string): Promise<Result<OpenAIResponsesProvider>> {
     const apiKey = this.environment.get("OPENAI_API_KEY");
-    if (apiKey !== undefined && apiKey.length > 0) return { ok: true, value: new OpenAIResponsesProvider(apiKey, this.fetch) };
+    if (apiKey !== undefined && apiKey.length > 0) return { ok: true, value: new OpenAIResponsesProvider(apiKey, this.fetch, undefined, modelId, reasoningEffort) };
     const resolved = await resolveOAuthCredential(this.environment, this.oauthFetch, this.authFile);
     if (!resolved.ok) return resolved;
     const accountId = resolved.value.credential.accountId;
     if (accountId === undefined) return fail("OPENAI_OAUTH_ACCOUNT_REQUIRED", "OpenAI OAuth credentials must include a ChatGPT account ID");
-    return { ok: true, value: new OpenAIResponsesProvider(resolved.value.credential.access, this.fetch, { accountId }) };
+    return { ok: true, value: new OpenAIResponsesProvider(resolved.value.credential.access, this.fetch, { accountId }, modelId, reasoningEffort) };
   }
 }
 

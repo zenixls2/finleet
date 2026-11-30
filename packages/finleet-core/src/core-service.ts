@@ -387,6 +387,7 @@ export class CoreService {
       (childSessionId) => this.cleanupJobPermissions(owner, childSessionId, undefined, "Background agent ended"),
       this.backgroundPool,
       true,
+      this.references,
     );
     entries.push(...backgroundAgentTools(scheduler));
     tools = new ToolRegistry(new Map(entries));
@@ -432,7 +433,7 @@ export class CoreService {
         this.options.openAiFetch,
         this.options.oauthFetch,
         option(this.options.args, "--auth-file"),
-      ).resolve();
+      ).resolve(option(this.options.args, "--model") ?? "gpt-5.6-luna", option(this.options.args, "--reasoning-effort"));
       return resolved.ok ? { ok: true, value: { provider: resolved.value } } : resolved;
     }
     if (!compatible) return { ok: true, value: { provider: new FakeProvider() } };
@@ -659,8 +660,10 @@ export class CoreService {
   }
 
   private hasValidOpenAiResponsesArguments(): boolean {
-    return option(this.options.args, "--model") === "gpt-5.6-luna"
-      && option(this.options.args, "--reasoning-effort") === "high";
+    const model = option(this.options.args, "--model");
+    const effort = option(this.options.args, "--reasoning-effort");
+    return (model === undefined || /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(model))
+      && (effort === undefined || /^[a-z][a-z0-9_-]{0,31}$/.test(effort));
   }
 
   private permissionGrant(owner: string, sessionId: string, request: PermissionRequest): string {

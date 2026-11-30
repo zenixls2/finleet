@@ -40,7 +40,7 @@ test("spawn advertisement exposes coding profile only for host-enabled scheduler
   assert.deepEqual(legacy, {
     name: "spawn_agent",
     description: "Start a bounded read-only background research agent. Omit mode for the legacy immediate agent metadata response; mode 'blocking' waits and returns a terminal envelope; mode 'async' returns a callbackId and durably records a background_agent_callback tool result after the originating spawn result.",
-    inputSchema: { type: "object", properties: { task: { type: "string" }, mode: { type: "string", enum: ["blocking", "async"] } }, required: ["task"] },
+    inputSchema: { type: "object", properties: { task: { type: "string", minLength: 1, maxLength: 512, description: "Self-contained concise task; split larger assignments into independent jobs." }, mode: { type: "string", enum: ["blocking", "async"] }, contextWindow: { type: "integer", minimum: 1, maximum: 131072, description: "Maximum projected conversation characters for this worker; excludes fixed instructions and tool schemas. Defaults to 65536 for coding and 1024 for research." } }, required: ["task"] },
   });
   const enabled = new BackgroundAgentScheduler(log, provider, new ToolRegistry(new Map()), undefined, "", process.cwd(), undefined, undefined, new BackgroundAgentPool(), true);
   const advertised = advertisement(enabled);
@@ -49,8 +49,8 @@ test("spawn advertisement exposes coding profile only for host-enabled scheduler
   assert.deepEqual(advertised.inputSchema, {
     type: "object",
     properties: {
-      task: { type: "string" },
-      mode: { type: "string", enum: ["blocking", "async"] },
+      task: { type: "string", minLength: 1, maxLength: 512, description: "Self-contained concise task; split larger assignments into independent jobs." },
+      mode: { type: "string", enum: ["blocking", "async"] }, contextWindow: { type: "integer", minimum: 1, maximum: 131072, description: "Maximum projected conversation characters for this worker; excludes fixed instructions and tool schemas. Defaults to 65536 for coding and 1024 for research." },
       profile: { type: "string", enum: [BACKGROUND_AGENT_PROFILE, CODE_PROFILE_ID], description: "Defaults to read-only research; code-maintenance is read-only reference lookup with fresh context" },
     },
     required: ["task"],
@@ -95,6 +95,9 @@ test("coding background profile requires host opt-in and fresh context, with onl
   assert.ok(events.ok);
   assert.ok(events.value.some((event) => event.kind === "ToolSucceeded" && event.data.result?.includes("example.ts")));
   assert.ok(!events.value.some((event) => event.kind === "ContinuationWindowOpened"));
+  assert.ok(events.value.some((event) => event.kind === "BackgroundAgentCreated" && event.data.contextWindow === 65536));
+  assert.equal(enabled.spawn(parent("too-small"), { ...input, contextWindow: 1 }).ok, false);
+  assert.equal(enabled.spawn(parent("too-large"), { ...input, contextWindow: 131073 }).ok, false);
 });
 
 test("coding background worker uses a total cancellation deadline", async () => {
@@ -395,7 +398,7 @@ test("async terminal failure emits one structured callback and invalid modes fai
   const provider: Provider = { providerId: "fake", modelId: "fake/finleet", mode: "fake", async *stream(): AsyncIterable<ProviderEvent> { yield { type: "finished", finishReason: "error", usage: { inputTokens: 0, outputTokens: 0 } }; } };
   const control = scheduler(log, provider); const result = await control.spawnForTool(parent("async-failure"), { task: "research", mode: "async" });
   assert.equal(result.ok, true); await tick(); await tick(); const events = log.read(); assert.equal(events.ok, true); if (events.ok) { const callback = events.value.find((event) => event.kind === "BackgroundAgentCallback"); assert.equal(callback?.kind === "BackgroundAgentCallback" && callback.data.envelope.status, "failed"); }
-  const tools = backgroundAgentTools(control); const spawn = tools.at(0); assert.notEqual(spawn, undefined); if (spawn !== undefined) { assert.equal(spawn[1].decode({ task: "research", mode: "later" }).ok, false); assert.deepEqual(spawn[1].advertisement.inputSchema, { type: "object", properties: { task: { type: "string" }, mode: { type: "string", enum: ["blocking", "async"] } }, required: ["task"] }); }
+  const tools = backgroundAgentTools(control); const spawn = tools.at(0); assert.notEqual(spawn, undefined); if (spawn !== undefined) { assert.equal(spawn[1].decode({ task: "research", mode: "later" }).ok, false); assert.deepEqual(spawn[1].advertisement.inputSchema, { type: "object", properties: { task: { type: "string", minLength: 1, maxLength: 512, description: "Self-contained concise task; split larger assignments into independent jobs." }, mode: { type: "string", enum: ["blocking", "async"] }, contextWindow: { type: "integer", minimum: 1, maximum: 131072, description: "Maximum projected conversation characters for this worker; excludes fixed instructions and tool schemas. Defaults to 65536 for coding and 1024 for research." } }, required: ["task"] }); }
 });
 
 test("list_agents projects only caller-scoped live agents in creation order without sensitive fields", async () => {

@@ -15,7 +15,7 @@ export const DEFAULT_AGENT_SELECTION_PROMPT = [
 export const DEFAULT_SELECTED_AGENT_PROMPT = [
   "Primary agent: coordinator.",
   "Complete the user's request with the available tools while preserving Finleet's durable execution and permission boundaries.",
-  "For coding tasks, use workspace references and dependency-version documentation as needed; delegate independent read-only code jobs with the code-maintenance profile.",
+  "For coding tasks, use workspace references and dependency-version documentation as needed; delegate independent read-only code jobs with the code-maintenance profile. Keep every spawn_agent task self-contained and at most 512 characters; split longer assignments into smaller independent jobs. If a task is rejected for length, shorten it and retry. Choose contextWindow in characters independently of task length (up to 131072); use smaller budgets for simple jobs and larger budgets for multi-turn reference work. Search the workspace index instead of copying entire files into assignments.",
   "For financial or general research, use the corresponding tools and read-only-research profile for delegated jobs.",
   "Choose each worker's profile according to its assignment; use fresh context and integrate its bounded result into the final response.",
 ].join("\n");

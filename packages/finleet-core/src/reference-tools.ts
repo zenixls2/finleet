@@ -12,7 +12,7 @@ const IDENTIFIER = /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u;
 
 export const REFERENCE_TOOL_NAME = "find_references";
 
-interface ReferenceInput {
+export interface ReferenceInput {
   identifier: string;
   limit: number;
 }

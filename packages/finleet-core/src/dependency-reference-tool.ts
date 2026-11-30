@@ -38,7 +38,7 @@ export function dependencyReferenceTool(options: DependencyReferenceOptions = {}
         required: ["packageName"],
         additionalProperties: false,
         properties: {
-          packageName: { type: "string", minLength: 1, maxLength: MAX_DEPENDENCY_PACKAGE_NAME, pattern: DEPENDENCY_PACKAGE_NAME_PATTERN.source },
+          packageName: { type: "string", minLength: 1, maxLength: MAX_DEPENDENCY_PACKAGE_NAME, pattern: "^(@[a-zA-Z0-9][a-zA-Z0-9._-]*/)?[a-zA-Z0-9][a-zA-Z0-9._-]*$" },
           query: { type: "string", minLength: 1, maxLength: MAX_DEPENDENCY_QUERY },
           latest: { type: "boolean", default: false },
         },

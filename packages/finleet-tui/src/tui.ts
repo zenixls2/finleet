@@ -1155,7 +1155,7 @@ interface TuiSettings {
   model: string;
   agent: "primary" | "build";
   thinking: boolean;
-  thinkingEffort: "low" | "medium" | "high";
+  thinkingEffort: string;
   details: boolean;
   journal: string;
   contextWindow: number;
@@ -2557,7 +2557,7 @@ const parseSettings = (args: readonly string[]): TuiSettings => {
     model,
     agent: "primary",
     thinking: true,
-    thinkingEffort: "high",
+    thinkingEffort: option(args, "--reasoning-effort") ?? "default",
     details: false,
     journal: option(args, "--journal") ?? ".finleet/journal.jsonl",
     contextWindow: Number.isSafeInteger(requestedContextWindow) && requestedContextWindow > 0 ? requestedContextWindow : 128_000,

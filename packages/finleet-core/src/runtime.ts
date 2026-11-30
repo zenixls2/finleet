@@ -21,7 +21,7 @@ export interface ToolDefinition<I, O> { advertisement: ToolAdvertisement; durabl
 export interface FinanceContext { text: string; provenance: readonly { source: string; asOf: string; digest: string }[]; usedChars: number; budgetChars: number; }
 export interface RunResult { history: readonly HistoryMessage[]; promotedPromptId: string; runId: string; }
 export interface RecordedRunResult extends RunResult { outcome: "finished" | "failed"; }
-export interface RunnerOptions { plan?: GraphPlanDraft; agentId?: string; now?: () => Date; timeZone?: string; contextMode?: "financial" | "nonfinancial"; }
+export interface RunnerOptions { plan?: GraphPlanDraft; agentId?: string; now?: () => Date; timeZone?: string; contextMode?: "financial" | "nonfinancial"; historyBudgetChars?: number; }
 
 const record = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 export const hasApprovedPermission = (context: ToolContext, requiredPermission: Permission, scope: string): boolean => context.approvedPermission instanceof ApprovalCapability && context.approvedPermission.matches(requiredPermission, scope);
@@ -64,6 +64,7 @@ const providerFailure = (cause: unknown): FinleetError => {
   const code = cause instanceof Error ? cause.message : undefined;
   if (code === "OPENAI_RESPONSES_REQUEST_FAILED") return { code, message: "OpenAI Responses request could not be sent" };
   if (code === "OPENAI_RESPONSES_RESPONSE_INVALID") return { code, message: "OpenAI Responses returned an invalid response" };
+  if (code?.startsWith("OPENAI_RESPONSES_RESPONSE_INVALID:")) return { code: "OPENAI_RESPONSES_RESPONSE_INVALID", message: code.slice("OPENAI_RESPONSES_RESPONSE_INVALID: ".length) };
   if (code?.startsWith("OPENAI_RESPONSES_HTTP_FAILURE:")) return { code: "OPENAI_RESPONSES_HTTP_FAILURE", message: code };
   if (code === "OPENAI_RESPONSES_HTTP_FAILURE") return { code, message: "OpenAI Responses provider failed" };
   return { code: "PROVIDER_EXCEPTION", message: "Provider execution failed" };
@@ -314,7 +315,11 @@ async run(sessionId: string): Promise<Result<RunResult>> {
     let localToolActivityProduced = false;
     for (let turn = 1; turn <= plan.limits.maxTurns; turn += 1) {
        const current = this.log.read(); if (!current.ok) return current; const history = projectHistory(current.value, sessionId); const priorToolFailure = hasPriorToolFailure(current.value, sessionId, inputEventId); const effectId = `${runId}:provider:${turn}`; const providerCallId = `${runId}:turn-${turn}`;
-    this.log.append(sessionId, { kind: "GraphTransition", data: { runId, planId: plan.planId, planVersion: plan.version, nodeId: "history", sequence: turn * 2 - 1, outcome: "loaded", inputDigest: digest(stableJson(history.map((message) => ({ role: message.role, content: message.content })))) } });
+    const historyBudget = this.options.historyBudgetChars;
+       if (historyBudget !== undefined && history.reduce((chars, message) => chars + message.content.length, 0) > historyBudget) {
+         return this.terminalFailure(sessionId, runId, plan, providerCallId, { code: "AGENT_CONTEXT_BUDGET_EXCEEDED", message: `Worker conversation exceeded ${historyBudget} characters; delegate a narrower job or request a larger context window` });
+       }
+       this.log.append(sessionId, { kind: "GraphTransition", data: { runId, planId: plan.planId, planVersion: plan.version, nodeId: "history", sequence: turn * 2 - 1, outcome: "loaded", inputDigest: digest(stableJson(history.map((message) => ({ role: message.role, content: message.content })))) } });
       if (effectClaimed(current.value, effectId)) return fail("EFFECT_ALREADY_CLAIMED", "A provider effect was already claimed and requires recorded replay"); this.log.append(sessionId, { kind: "EffectClaimed", data: { effectId, kind: "provider", requestDigest: digest(stableJson({ provider: this.provider.providerId, model: modelId, history: history.map((message) => message.content) })), retryPolicy: "recorded-outcome" } }); this.log.append(sessionId, { kind: "ProviderTurnStarted", data: { provider: this.provider.providerId, model: modelId, providerCallId, effectId } });
        let finished: Extract<ProviderEvent, { type: "finished" }> | undefined; let localCalls = false; let localToolCallRequested = false; let providerTextProduced = false; let toolActivityProduced = false; let triggerToolEffectId: string | undefined; const controller = new AbortController(); let iterator: AsyncIterator<ProviderEvent> | undefined; const deadline = { value: Date.now() + plan.limits.timeoutMs }; const abortFromCaller = (): void => controller.abort();
     if (this.signal?.aborted === true) controller.abort(); else this.signal?.addEventListener("abort", abortFromCaller, { once: true });

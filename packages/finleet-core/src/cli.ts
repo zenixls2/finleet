@@ -92,7 +92,7 @@ const openBrowserUrl = (url: string): Promise<void> => new Promise((resolve, rej
   execFile(launch.command, launch.args, { windowsHide: true }, (error) => error === null ? resolve() : reject(error));
 });
 export const tuiServiceArgs = (args: readonly string[]): readonly string[] => [
-  "exec", "--provider", option(args, "--provider") ?? "openai-responses", "--model", option(args, "--model") ?? "gpt-5.6-luna", "--reasoning-effort", "high", "--exchange", "paper", "--journal", option(args, "--journal") ?? ".finleet/journal.jsonl",
+  "exec", "--provider", option(args, "--provider") ?? "openai-responses", "--model", option(args, "--model") ?? "gpt-5.6-luna", ...(option(args, "--reasoning-effort") === undefined ? [] : ["--reasoning-effort", option(args, "--reasoning-effort")!]), "--exchange", "paper", "--journal", option(args, "--journal") ?? ".finleet/journal.jsonl",
   ...(option(args, "--context-window") === undefined ? [] : ["--context-window", option(args, "--context-window")!]),
   ...(option(args, "--cache") === undefined ? [] : ["--cache", option(args, "--cache")!]),
   ...(option(args, "--auth-file") === undefined ? [] : ["--auth-file", option(args, "--auth-file")!]),

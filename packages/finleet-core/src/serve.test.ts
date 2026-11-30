@@ -6,10 +6,13 @@ import { execute, tuiServiceArgs } from "./cli.js";
 
 test("serve preserves default service arguments and forwards existing options", () => {
   const defaults = tuiServiceArgs([]);
-  assert.deepEqual(defaults, ["exec", "--provider", "openai-responses", "--model", "gpt-5.6-luna", "--reasoning-effort", "high", "--exchange", "paper", "--journal", ".finleet/journal.jsonl"]);
+  assert.deepEqual(defaults, ["exec", "--provider", "openai-responses", "--model", "gpt-5.6-luna", "--exchange", "paper", "--journal", ".finleet/journal.jsonl"]);
   assert.deepEqual(tuiServiceArgs(["--provider", "fake", "--journal", "custom.jsonl", "--context-window", "10000", "--cache", "catalog.json", "--auth-file", "auth.json", "--allow-all-permissions"]), [
-    "exec", "--provider", "fake", "--model", "gpt-5.6-luna", "--reasoning-effort", "high", "--exchange", "paper", "--journal", "custom.jsonl",
+    "exec", "--provider", "fake", "--model", "gpt-5.6-luna", "--exchange", "paper", "--journal", "custom.jsonl",
     "--context-window", "10000", "--cache", "catalog.json", "--auth-file", "auth.json", "--allow-all-permissions",
+  ]);
+  assert.deepEqual(tuiServiceArgs(["--provider", "openai", "--model", "gpt-5-mini", "--reasoning-effort", "low"]), [
+    "exec", "--provider", "openai", "--model", "gpt-5-mini", "--reasoning-effort", "low", "--exchange", "paper", "--journal", ".finleet/journal.jsonl",
   ]);
 });
 
