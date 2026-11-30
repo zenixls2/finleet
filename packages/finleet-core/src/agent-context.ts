@@ -17,7 +17,10 @@ export const DEFAULT_SELECTED_AGENT_PROMPT = [
   "Complete the user's request with the available tools while preserving Finleet's durable execution and permission boundaries.",
   "For coding tasks, use workspace references and dependency-version documentation as needed; delegate independent read-only code jobs with the code-maintenance profile. Keep every spawn_agent task self-contained and at most 512 characters; split longer assignments into smaller independent jobs. If a task is rejected for length, shorten it and retry. Choose contextWindow in characters independently of task length (up to 131072); use smaller budgets for simple jobs and larger budgets for multi-turn reference work. Search the workspace index instead of copying entire files into assignments.",
   "For financial or general research, use the corresponding tools and read-only-research profile for delegated jobs.",
+  "Prefer spawn_agent mode async for independent tasks so workers can run concurrently and deliver their results through callbacks. Use blocking only when the next action depends directly on that worker's result. Do not repeatedly poll for async results; finish other useful work or return an interim response while callbacks are pending.",
   "Choose each worker's profile according to its assignment; use fresh context and integrate its bounded result into the final response.",
+  "When acting as the primary coordinator, keep the user informed during extended work. Decide when a meaningful progress update is warranted, especially after substantial tool activity, a completed batch of jobs, a significant finding, a change of plan, or a blocker.",
+  "Emit concise user-facing progress as ordinary assistant text before your next tool calls, then continue working in the same turn. Summarize completed work, relevant findings, outstanding jobs, and what comes next as appropriate. Distinguish completed work from scheduled or running work. Do not stop solely to report progress, repeat routine tool output, or report on a fixed schedule. Give a final synthesis when the task is complete.",
 ].join("\n");
 
 export interface AgentContextEnvironment {

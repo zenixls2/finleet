@@ -1,5 +1,6 @@
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { assessToolLoop } from "./loop-detection.js";
 import { digest, EventLog, fail, FixturePaperExchange, MAX_EVENT_PREVIEW, MAX_EVENT_TEXT, MAX_TOOL_RESULT, nextInboxItem, projectHistory, redactJson, redactOutputText, redactToolResult, sealBackgroundAgentBatches, type DurableEvent, type EventOfKind, type ExchangeAdapter, type FinleetError, type GraphPlan, type GraphPlanDraft, type HistoryMessage, type Json, type McpContract, type Permission, type PluginContract, type ProviderAdapter, type ProviderFinishReason, type Result } from "./domain.js";
 
 export interface ProviderRequest { providerId: string; modelId: string; messages: readonly HistoryMessage[]; system: string; tools: readonly ToolAdvertisement[]; signal?: AbortSignal; }
@@ -126,7 +127,7 @@ export class ToolRegistry {
   async invoke(name: string, input: unknown, context: ToolContext): Promise<Result<Json>> { const prepared = this.prepare(name, input, context); return prepared.ok ? this.invokePrepared(prepared.value, context) : prepared; }
 }
 export function quoteTool(exchange: FixturePaperExchange): ToolDefinition<{ symbol: string }, { symbol: string; price: number; currency: "USD"; asOf: string; source: "paper-fixture" }> {
-  return { advertisement: { name: "paper_quote", description: "Read a deterministic paper-market quote", requiredPermission: "market:read", inputSchema: { type: "object", required: ["symbol"], additionalProperties: false } }, decode(input) { if (!record(input) || Object.keys(input).length !== 1) return fail("TOOL_ARGUMENT_INVALID", "Expected exactly { symbol: string }"); const symbol = stringField(input, "symbol"); return symbol.ok ? { ok: true, value: { symbol: symbol.value } } : symbol; }, authorize(context) { return context.permissions.has("market:read") ? { ok: true, value: undefined } : fail("TOOL_DENIED", "market:read permission is required"); }, execute(input) { return exchange.quote(input.symbol); }, encode(output) { return { symbol: output.symbol, price: output.price, currency: output.currency, asOf: output.asOf, source: output.source }; } };
+  return { advertisement: { name: "paper_quote", description: "Read a deterministic paper-market quote", requiredPermission: "market:read", inputSchema: { type: "object", properties: { symbol: { type: "string" } }, required: ["symbol"], additionalProperties: false } }, decode(input) { if (!record(input) || Object.keys(input).length !== 1) return fail("TOOL_ARGUMENT_INVALID", "Expected exactly { symbol: string }"); const symbol = stringField(input, "symbol"); return symbol.ok ? { ok: true, value: { symbol: symbol.value } } : symbol; }, authorize(context) { return context.permissions.has("market:read") ? { ok: true, value: undefined } : fail("TOOL_DENIED", "market:read permission is required"); }, execute(input) { return exchange.quote(input.symbol); }, encode(output) { return { symbol: output.symbol, price: output.price, currency: output.currency, asOf: output.asOf, source: output.source }; } };
 }
 
 export function financeContext(exchange: FixturePaperExchange, permissions: ReadonlySet<Permission>, budgetChars: number): Result<FinanceContext> {
@@ -239,12 +240,12 @@ export class Runner { constructor(private readonly log: EventLog, private readon
     if (this.options.contextMode === "nonfinancial") return { ok: true, value: { text: "", provenance: [], usedChars: 0, budgetChars: 0 } };
     return financeContext(new FixturePaperExchange(), this.permissions, 400);
   }
-  private providerRequest(modelId: string, messages: readonly HistoryMessage[], context: FinanceContext, signal?: AbortSignal): ProviderRequest {
+  private providerRequest(modelId: string, messages: readonly HistoryMessage[], context: FinanceContext, signal?: AbortSignal, reassessment?: string): ProviderRequest {
     const stableSystem = [this.agentContext, context.text].filter((value) => value.length > 0).join("\n\n");
     const tools = this.tools.advertised();
     const timestamp = formatLocalTimestamp((this.options.now ?? (() => new Date()))(), this.options.timeZone ?? localIanaTimeZone());
     const dynamicContext = `Request-local timestamp: ${timestamp}. This timestamp was fetched for this request and applies to the latest/final message in the current messages array.`;
-    return { providerId: this.provider.providerId, modelId, messages, system: [stableSystem, dynamicContext].filter((value) => value.length > 0).join("\n\n"), tools, ...(signal === undefined ? {} : { signal }) };
+    return { providerId: this.provider.providerId, modelId, messages, system: [stableSystem, dynamicContext, reassessment ?? ""].filter((value) => value.length > 0).join("\n\n"), tools, ...(signal === undefined ? {} : { signal }) };
   }
 async run(sessionId: string): Promise<Result<RunResult>> {
   let outcome: Result<RunResult> = fail("RUNNER_UNSET", "Runner did not execute");
@@ -315,7 +316,9 @@ async run(sessionId: string): Promise<Result<RunResult>> {
     let localToolActivityProduced = false;
     for (let turn = 1; turn <= plan.limits.maxTurns; turn += 1) {
        const current = this.log.read(); if (!current.ok) return current; const history = projectHistory(current.value, sessionId); const priorToolFailure = hasPriorToolFailure(current.value, sessionId, inputEventId); const effectId = `${runId}:provider:${turn}`; const providerCallId = `${runId}:turn-${turn}`;
-    const historyBudget = this.options.historyBudgetChars;
+       const reassessment = assessToolLoop(current.value, sessionId, inputEventId);
+       if (reassessment?.stop) return this.terminalFailure(sessionId, runId, plan, providerCallId, { code: "AGENT_TOOL_LOOP_DETECTED", message: `Stopped after repeated unsuccessful reassessment: ${reassessment.reason}` });
+     const historyBudget = this.options.historyBudgetChars;
        if (historyBudget !== undefined && history.reduce((chars, message) => chars + message.content.length, 0) > historyBudget) {
          return this.terminalFailure(sessionId, runId, plan, providerCallId, { code: "AGENT_CONTEXT_BUDGET_EXCEEDED", message: `Worker conversation exceeded ${historyBudget} characters; delegate a narrower job or request a larger context window` });
        }
@@ -323,12 +326,12 @@ async run(sessionId: string): Promise<Result<RunResult>> {
       if (effectClaimed(current.value, effectId)) return fail("EFFECT_ALREADY_CLAIMED", "A provider effect was already claimed and requires recorded replay"); this.log.append(sessionId, { kind: "EffectClaimed", data: { effectId, kind: "provider", requestDigest: digest(stableJson({ provider: this.provider.providerId, model: modelId, history: history.map((message) => message.content) })), retryPolicy: "recorded-outcome" } }); this.log.append(sessionId, { kind: "ProviderTurnStarted", data: { provider: this.provider.providerId, model: modelId, providerCallId, effectId } });
        let finished: Extract<ProviderEvent, { type: "finished" }> | undefined; let localCalls = false; let localToolCallRequested = false; let providerTextProduced = false; let toolActivityProduced = false; let triggerToolEffectId: string | undefined; const controller = new AbortController(); let iterator: AsyncIterator<ProviderEvent> | undefined; const deadline = { value: Date.now() + plan.limits.timeoutMs }; const abortFromCaller = (): void => controller.abort();
     if (this.signal?.aborted === true) controller.abort(); else this.signal?.addEventListener("abort", abortFromCaller, { once: true });
-    try { iterator = this.provider.stream(this.providerRequest(modelId, history, context.value, controller.signal))[Symbol.asyncIterator](); while (true) { const remaining = deadline.value - Date.now(); if (remaining <= 0) return this.terminalFailure(sessionId, runId, plan, providerCallId, { code: "PROVIDER_TIMEOUT", message: "Provider turn exceeded the configured timeout" }, effectId); const next = await nextProviderEvent(iterator, controller.signal, remaining); if (next.kind === "aborted" || controller.signal.aborted) return this.terminalFailure(sessionId, runId, plan, providerCallId, { code: "EXECUTION_ABORTED", message: "Execution was interrupted" }, effectId); if (next.kind === "timeout") return this.terminalFailure(sessionId, runId, plan, providerCallId, { code: "PROVIDER_TIMEOUT", message: "Provider turn exceeded the configured timeout" }, effectId); if (next.value.done) break; const event = next.value.value;
+    try { iterator = this.provider.stream(this.providerRequest(modelId, history, context.value, controller.signal, reassessment?.instruction))[Symbol.asyncIterator](); while (true) { const remaining = deadline.value - Date.now(); if (remaining <= 0) return this.terminalFailure(sessionId, runId, plan, providerCallId, { code: "PROVIDER_TIMEOUT", message: "Provider turn exceeded the configured timeout" }, effectId); const next = await nextProviderEvent(iterator, controller.signal, remaining); if (next.kind === "aborted" || controller.signal.aborted) return this.terminalFailure(sessionId, runId, plan, providerCallId, { code: "EXECUTION_ABORTED", message: "Execution was interrupted" }, effectId); if (next.kind === "timeout") return this.terminalFailure(sessionId, runId, plan, providerCallId, { code: "PROVIDER_TIMEOUT", message: "Provider turn exceeded the configured timeout" }, effectId); if (next.value.done) break; const event = next.value.value;
         if (event.type === "text") { const textProduced = this.appendProviderText(sessionId, providerCallId, event.text); providerTextProduced ||= textProduced; }
         else if (event.type === "finished") { finished = event; break; }
-          else if (event.type === "local_tool_call") { toolActivityProduced = true; if (this.provider.mode !== "fake") this.log.append(sessionId, { kind: "ToolFailed", data: { callId: event.callId, code: "LOCAL_TOOL_DISPATCH_DEFERRED", message: "Only explicitly local-owned advertised tools may be dispatched" } }); else { localToolCallRequested = true; triggerToolEffectId = toolEffectId(inputEventId, event.callId); const replayedFailure = this.hasRecordedToolFailure(current.value, inputEventId, event.callId); const tool = await this.settleTool(sessionId, inputEventId, runId, providerCallId, event, controller, deadline); if (!tool.ok) return this.terminalFailure(sessionId, runId, plan, providerCallId, tool.error, effectId); if (tool.value === "succeeded") localToolActivityProduced = true; else if (replayedFailure) return this.terminalFailure(sessionId, runId, plan, providerCallId, tool.value.error, effectId); else { pendingToolFailure = tool.value.error; localCalls = true; } } }
+          else if (event.type === "local_tool_call") { toolActivityProduced = true; if (this.provider.mode !== "fake") this.log.append(sessionId, { kind: "ToolFailed", data: { callId: event.callId, code: "LOCAL_TOOL_DISPATCH_DEFERRED", message: "Only explicitly local-owned advertised tools may be dispatched" } }); else { localToolCallRequested = true; triggerToolEffectId = toolEffectId(inputEventId, event.callId); const replayedFailure = this.hasRecordedToolFailure(current.value, inputEventId, event.callId); const tool = await this.settleTool(sessionId, inputEventId, runId, providerCallId, event, controller, deadline, plan.limits.timeoutMs); if (!tool.ok) return this.terminalFailure(sessionId, runId, plan, providerCallId, tool.error, effectId); if (tool.value === "succeeded") localToolActivityProduced = true; else if (replayedFailure) return this.terminalFailure(sessionId, runId, plan, providerCallId, tool.value.error, effectId); else { pendingToolFailure = tool.value.error; localCalls = true; } } }
        else if (event.execution === "provider") { toolActivityProduced = true; this.log.append(sessionId, { kind: "ToolFailed", data: { callId: event.callId, code: "PROVIDER_TOOL_DEFERRED", message: `Provider-executed tool ${event.name} is not locally dispatched` } }); }
-          else { localCalls = true; triggerToolEffectId = toolEffectId(inputEventId, event.callId); const replayedFailure = this.hasRecordedToolFailure(current.value, inputEventId, event.callId); const tool = await this.settleTool(sessionId, inputEventId, runId, providerCallId, { type: "local_tool_call", callId: event.callId, name: event.name, arguments: event.arguments }, controller, deadline); if (!tool.ok) return this.terminalFailure(sessionId, runId, plan, providerCallId, tool.error, effectId); if (tool.value !== "succeeded" && replayedFailure) return this.terminalFailure(sessionId, runId, plan, providerCallId, tool.value.error, effectId); if (tool.value !== "succeeded") pendingToolFailure = tool.value.error; }
+          else { localCalls = true; triggerToolEffectId = toolEffectId(inputEventId, event.callId); const replayedFailure = this.hasRecordedToolFailure(current.value, inputEventId, event.callId); const tool = await this.settleTool(sessionId, inputEventId, runId, providerCallId, { type: "local_tool_call", callId: event.callId, name: event.name, arguments: event.arguments }, controller, deadline, plan.limits.timeoutMs); if (!tool.ok) return this.terminalFailure(sessionId, runId, plan, providerCallId, tool.error, effectId); if (tool.value !== "succeeded" && replayedFailure) return this.terminalFailure(sessionId, runId, plan, providerCallId, tool.value.error, effectId); if (tool.value !== "succeeded") pendingToolFailure = tool.value.error; }
     } } catch (cause) { return this.terminalFailure(sessionId, runId, plan, providerCallId, providerFailure(cause), effectId); } finally { this.signal?.removeEventListener("abort", abortFromCaller); await abortProviderIterator(iterator, controller); }
      if (finished === undefined) return this.terminalFailure(sessionId, runId, plan, providerCallId, { code: "PROVIDER_INCOMPLETE", message: "Provider stream ended without a terminal event" }, effectId);
          if (finished.finishReason === "error" || finished.finishReason === "other") return this.terminalFailure(sessionId, runId, plan, providerCallId, { code: "PROVIDER_TERMINAL_ERROR", message: "Provider reported a terminal error" }, effectId);
@@ -407,7 +410,20 @@ async run(sessionId: string): Promise<Result<RunResult>> {
      }
      return produced;
    }
-  private async settleTool(sessionId: string, inputEventId: string, runId: string, providerCallId: string, event: Extract<ProviderEvent, { type: "local_tool_call" }>, controller?: AbortController, deadline?: { value: number }): Promise<Result<"succeeded" | { status: "failed"; error: FinleetError }>> {
+  private async settleTool(sessionId: string, inputEventId: string, runId: string, providerCallId: string, event: Extract<ProviderEvent, { type: "local_tool_call" }>, providerController: AbortController, providerDeadline: { value: number }, toolTimeoutMs: number): Promise<Result<"succeeded" | { status: "failed"; error: FinleetError }>> {
+    const started = Date.now();
+    const controller = new AbortController();
+    const abort = (): void => controller.abort();
+    if (providerController.signal.aborted) abort();
+    else providerController.signal.addEventListener("abort", abort, { once: true });
+    try {
+      return await this.recordTool(sessionId, inputEventId, runId, providerCallId, event, controller, toolTimeoutMs);
+    } finally {
+      providerController.signal.removeEventListener("abort", abort);
+      providerDeadline.value += Math.max(0, Date.now() - started);
+    }
+  }
+  private async recordTool(sessionId: string, inputEventId: string, runId: string, providerCallId: string, event: Extract<ProviderEvent, { type: "local_tool_call" }>, controller: AbortController, toolTimeoutMs: number): Promise<Result<"succeeded" | { status: "failed"; error: FinleetError }>> {
     const effectId = toolEffectId(inputEventId, event.callId);
    const argumentDigest = digest(stableJson(record(event.arguments) ? sanitizeObject(event.arguments) : "invalid"));
    const requestDigest = digest(stableJson({ name: event.name, callId: event.callId, argumentsDigest: argumentDigest }));
@@ -442,13 +458,7 @@ async run(sessionId: string): Promise<Result<RunResult>> {
           if (this.approver === undefined && requirement.interactiveRequired === true) {
             result = fail("TOOL_PERMISSION_REQUIRED", `Interactive approval is required for ${requirement.scope}`);
           } else if (this.approver !== undefined && requirement.interactiveRequired === true) {
-            const approvalStarted = Date.now();
-            let decision: PermissionDecision;
-            try {
-                decision = await this.approver({ toolName: event.name, requiredPermission: requirement.requiredPermission, scope: redactOutputText(requirement.scope), scopeKey: digest(requirement.scope), arguments: redactJson(sanitizeValue(event.arguments)), reviewSteps: (requirement.reviewSteps ?? ["Check the tool name and capability", "Review the redacted arguments", "Confirm the request is expected"]).map((step) => redactOutputText(step)), admissionId: inputEventId, ...(this.options.agentId === undefined ? {} : { agentId: this.options.agentId, childSessionId: sessionId }) });
-            } finally {
-              if (deadline !== undefined) deadline.value += Math.max(0, Date.now() - approvalStarted);
-            }
+             const decision = await this.approver({ toolName: event.name, requiredPermission: requirement.requiredPermission, scope: redactOutputText(requirement.scope), scopeKey: digest(requirement.scope), arguments: redactJson(sanitizeValue(event.arguments)), reviewSteps: (requirement.reviewSteps ?? ["Check the tool name and capability", "Review the redacted arguments", "Confirm the request is expected"]).map((step) => redactOutputText(step)), admissionId: inputEventId, ...(this.options.agentId === undefined ? {} : { agentId: this.options.agentId, childSessionId: sessionId }) });
             if (decision.decision === "reject") {
               const feedback = decision.feedback === undefined ? "" : `; feedback: ${bounded(stableJson(redactJson(sanitizeValue(decision.feedback))), MAX_EVENT_TEXT).value}`;
               result = fail("TOOL_PERMISSION_REJECTED", `Permission request rejected${feedback}`);
@@ -461,7 +471,7 @@ async run(sessionId: string): Promise<Result<RunResult>> {
    } catch { result = fail("TOOL_EXCEPTION", "Tool execution failed unexpectedly"); }
    this.log.append(sessionId, { kind: "ToolCalled", data: { callId: event.callId, name: event.name, argumentsDigest: argumentDigest, arguments: bounded(stableJson(redactJson(sanitizeValue(event.arguments))), MAX_EVENT_TEXT).value } });
    this.log.append(sessionId, { kind: "EffectClaimed", data: { effectId, kind: "tool", requestDigest, retryPolicy: "recorded-outcome" } });
-    if (result === undefined && preparedTool !== undefined) result = await this.executePrepared(preparedTool, executionContext, controller, deadline?.value);
+    if (result === undefined && preparedTool !== undefined) result = await this.executePrepared(preparedTool, executionContext, controller, Date.now() + toolTimeoutMs);
    if (result === undefined) result = fail("TOOL_EXCEPTION", "Tool execution failed unexpectedly");
    if (!result.ok) {
      this.log.append(sessionId, { kind: "ToolFailed", data: { callId: event.callId, code: result.error.code, message: bounded(result.error.message, MAX_EVENT_TEXT).value } });
@@ -481,12 +491,12 @@ async run(sessionId: string): Promise<Result<RunResult>> {
       const execution = this.tools.invokePrepared(prepared, context);
      if (deadline === undefined) return await execution;
      const remaining = deadline - Date.now();
-     if (remaining <= 0) { controller?.abort(); return fail("TOOL_TIMEOUT", "Local tool exceeded the configured turn timeout"); }
+     if (remaining <= 0) { controller?.abort(); return fail("TOOL_TIMEOUT", "Local tool exceeded its execution timeout"); }
       let timeout: ReturnType<typeof setTimeout> | undefined;
       let onAbort: (() => void) | undefined;
       const aborted = new Promise<{ kind: "aborted" }>((resolve) => { onAbort = () => resolve({ kind: "aborted" }); context.signal?.addEventListener("abort", onAbort, { once: true }); });
       const raced = await Promise.race([execution.then((value) => ({ kind: "result" as const, value })), new Promise<{ kind: "timeout" }>((resolve) => { timeout = setTimeout(() => resolve({ kind: "timeout" }), remaining); }), aborted]).finally(() => { if (timeout !== undefined) clearTimeout(timeout); if (onAbort !== undefined) context.signal?.removeEventListener("abort", onAbort); });
-      if (raced.kind === "timeout") { controller?.abort(); return fail("TOOL_TIMEOUT", "Local tool exceeded the configured turn timeout"); }
+      if (raced.kind === "timeout") { controller?.abort(); return fail("TOOL_TIMEOUT", "Local tool exceeded its execution timeout"); }
       if (raced.kind === "aborted") return fail("EXECUTION_ABORTED", "Execution was interrupted");
      return raced.value;
    } catch { return fail("TOOL_EXCEPTION", "Tool execution failed unexpectedly"); }

@@ -35,6 +35,32 @@ async function within<T>(promise: Promise<T>, message: string): Promise<T> {
   return await Promise.race([promise, new Promise<T>((_resolve, reject) => setTimeout(() => reject(new Error(message)), 2_000))]);
 }
 
+test("large tool events and subscription snapshots keep the TUI connection open", async () => {
+  await withClient(async (client, service) => {
+    await client.subscribe("large-live");
+    const result = "x".repeat(100 * 1024);
+    const received = new Promise<string | undefined>((resolve) => {
+      client.onEvent((event) => {
+        if (event.kind === "ToolSucceeded") resolve(event.data.result);
+      });
+    });
+    service.log.append("large-live", { kind: "ToolSucceeded", data: { callId: "large", preview: "large result", truncated: true, result } });
+    assert.equal(await within(received, "large event timed out"), result);
+    service.log.append("large-snapshot", { kind: "ToolSucceeded", data: { callId: "large", preview: "large result", truncated: true, result } });
+    const snapshot = await within(client.subscribe("large-snapshot"), "large snapshot timed out");
+    const event = snapshot.find((candidate) => candidate.kind === "ToolSucceeded");
+    assert.equal(event?.data.result, result);
+    assert.deepEqual(await client.listAgents("large-live"), []);
+  });
+});
+
+test("requests after closing the TUI connection reject instead of hanging", async () => {
+  await withClient(async (client) => {
+    await client.close();
+    await assert.rejects(within(client.listAgents("closed"), "request hung"), /connection closed/);
+  });
+});
+
 test("JSON-RPC validators reject malformed and authority-bearing envelopes", () => {
   assert.equal(parseRpcRequest({ jsonrpc: "2.0", id: 1, method: "prompt.submit", params: { prompt: "x", sessionId: "s", promptId: "p" } })?.method, "prompt.submit");
   assert.deepEqual(parsePromptSubmission({ prompt: "x", sessionId: "s", promptId: "p", delivery: "steer" }), { prompt: "x", sessionId: "s", promptId: "p", delivery: "steer" });

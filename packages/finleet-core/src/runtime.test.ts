@@ -983,7 +983,8 @@ test("durable continuation runs beyond 32 turns with stable lineage and no retry
     async *stream(request: ProviderRequest): AsyncIterable<ProviderEvent> {
        requests.push(request);
        if (requests.length <= 32) {
-         yield { type: "provider_tool_call", callId: `loop-${requests.length}`, name: "fetch_page", arguments: { url: "https://example.test/page" }, execution: "local" };
+         if (requests.length % 10 === 0) yield { type: "text", text: `Fetched ${requests.length - 1} pages; continuing with the remaining pages.` };
+         yield { type: "provider_tool_call", callId: `loop-${requests.length}`, name: "fetch_page", arguments: { url: `https://example.test/page/${requests.length}` }, execution: "local" };
          yield { type: "finished", finishReason: "tool-calls", usage: { inputTokens: 1, outputTokens: 1 } };
        } else {
          yield { type: "text", text: "Long-running job complete" };
@@ -1017,7 +1018,79 @@ test("durable continuation runs beyond 32 turns with stable lineage and no retry
   const retry = await new Runner(log, provider, new ToolRegistry(new Map([["fetch_page", fetchPage]]))).run("s");
    assert.equal(retry.ok, false);
    if (!retry.ok) assert.equal(retry.error.code, "INBOX_EMPTY");
-   assert.equal(requests.length, 33);
+    assert.equal(requests.length, 33);
+});
+
+test("multiple blocking tools receive independent time budgets without exhausting provider time", async () => {
+  let calls = 0;
+  const provider: Provider = {
+    providerId: "responses-test",
+    mode: "deferred",
+    async *stream() {
+      if (++calls === 1) {
+        for (let index = 0; index < 2; index += 1) yield { type: "provider_tool_call", callId: `slow-${index}`, name: "slow", arguments: {}, execution: "local" };
+        yield { type: "finished", finishReason: "tool-calls", usage: { inputTokens: 1, outputTokens: 1 } };
+      } else {
+        yield { type: "text", text: "Both results received." };
+        yield { type: "finished", finishReason: "stop", usage: { inputTokens: 1, outputTokens: 1 } };
+      }
+    },
+  };
+  const slow: ToolDefinition<unknown, string> = {
+    advertisement: { name: "slow", description: "Slow tool", inputSchema: { type: "object" } },
+    decode: (input) => ({ ok: true, value: input }),
+    authorize: () => ({ ok: true, value: undefined }),
+    execute: async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 150));
+      return { ok: true, value: "done" };
+    },
+    encode: (value) => value,
+  };
+  const log = new EventLog(journal());
+  log.admit({ sessionId: "s", promptId: "slow", prompt: "research", delivery: "queue" });
+  const plan = defaultPlan();
+  const result = await new Runner(log, provider, new ToolRegistry(new Map([["slow", slow]])), undefined, undefined, undefined, "", process.cwd(), undefined, undefined, { plan: { ...plan, limits: { ...plan.limits, timeoutMs: 250 } } }).run("s");
+  assert.ok(result.ok, JSON.stringify(result));
+  const events = log.read();
+  assert.ok(events.ok);
+  assert.equal(events.value.filter((event) => event.kind === "ToolSucceeded").length, 2);
+});
+
+test("persistent tool loops trigger reassessment and stop across continuation windows", async () => {
+  for (const scenario of ["identical", "alternating", "silent", "failed"] as const) {
+    const requests: ProviderRequest[] = [];
+    const provider: Provider = {
+      providerId: "responses-test",
+      mode: "deferred",
+      async *stream(request) {
+        requests.push(request);
+        if (scenario !== "silent") yield { type: "text", text: "Still checking." };
+        const page = scenario === "identical" ? 1 : scenario === "alternating" ? requests.length % 2 : requests.length;
+        yield { type: "provider_tool_call", callId: `loop-${requests.length}`, name: "inspect", arguments: { page }, execution: "local" };
+        yield { type: "finished", finishReason: "tool-calls", usage: { inputTokens: 1, outputTokens: 1 } };
+      },
+    };
+    const inspect: ToolDefinition<unknown, string> = {
+      advertisement: { name: "inspect", description: "Inspect", inputSchema: { type: "object" } },
+      decode: (input) => ({ ok: true, value: input }),
+      authorize: () => ({ ok: true, value: undefined }),
+      execute: () => scenario === "failed" ? fail("INSPECT_FAILED", "Unavailable") : { ok: true, value: "unchanged" },
+      encode: (value) => value,
+    };
+    const log = new EventLog(journal());
+    log.admit({ sessionId: "s", promptId: "loop", prompt: "inspect", delivery: "queue" });
+    const result = await new Runner(log, provider, new ToolRegistry(new Map([["inspect", inspect]]))).run("s");
+    assert.equal(result.ok, false);
+    if (!result.ok) assert.equal(result.error.code, "AGENT_TOOL_LOOP_DETECTED");
+    const warning = scenario === "silent" ? 8 : scenario === "alternating" ? 6 : 3;
+    assert.doesNotMatch(requests[warning - 1]!.system, /Tool-loop reassessment/);
+    assert.match(requests[warning]!.system, /Tool-loop reassessment/);
+    assert.equal(requests.length, scenario === "silent" ? 24 : 16);
+    const events = log.read();
+    assert.ok(events.ok);
+    assert.ok(events.value.some((event) => event.kind === "ContinuationWindowOpened"));
+    assert.equal(events.value.filter((event) => event.kind === "TaskConclusion").length, 1);
+  }
 });
 
 class DelayedLocalToolProvider implements Provider {

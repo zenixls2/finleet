@@ -83,7 +83,11 @@ export class BackgroundAgentScheduler {
     const spawned = this.spawn(parent, input); if (!spawned.ok) return spawned;
     if (input.mode === undefined) return spawned;
     if (input.mode === "async") { const agent = this.lookup(parent.sessionId, spawned.value.agentId); return agent?.callbackId === undefined || agent.batchId === undefined ? fail("AGENT_CALLBACK_MISSING", "Async background agent did not retain its callback identity") : { ok: true, value: { mode: "async", agent: this.public(agent), callbackId: agent.callbackId, batchId: agent.batchId } }; }
-    const terminal = await this.wait(parent.sessionId, spawned.value.agentId); if (!terminal.ok) return terminal;
+    const abort = (): void => { this.cancel(parent.sessionId, spawned.value.agentId); };
+    if (parent.signal?.aborted) abort();
+    else parent.signal?.addEventListener("abort", abort, { once: true });
+    const terminal = await this.wait(parent.sessionId, spawned.value.agentId).finally(() => parent.signal?.removeEventListener("abort", abort));
+    if (!terminal.ok) return terminal;
     const agent = this.lookup(parent.sessionId, spawned.value.agentId);
     return agent === undefined ? fail("AGENT_NOT_FOUND", "Background agent was not found after completion") : { ok: true, value: { mode: "blocking", agent: terminal.value, terminal: this.envelope(agent) } };
   }

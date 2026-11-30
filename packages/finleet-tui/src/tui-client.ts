@@ -1,5 +1,6 @@
 /** Typed JSON-RPC client consumed by the terminal UI. */
 import WebSocket from "ws";
+import { RPC_MAX_BYTES } from "finleet-core";
 import type { DurableEvent, LiveBackgroundAgent, LiveBackgroundAgentStatus, PromptSubmission, RpcPermissionRequest, RpcResponse } from "finleet-core";
 
 export type TuiPermissionRequest = Omit<RpcPermissionRequest, "admissionId"> & { admissionId?: string };
@@ -45,7 +46,7 @@ export class WebSocketTuiClient implements TuiClient {
     this.socket = new WebSocket(url, {
       headers: { "x-finleet-token": token },
       perMessageDeflate: false,
-      maxPayload: 64 * 1024,
+      maxPayload: RPC_MAX_BYTES,
     });
     this.socket.on("message", (raw) => this.receive(raw.toString()));
     this.socket.on("close", () => this.failPending());
@@ -126,9 +127,17 @@ export class WebSocketTuiClient implements TuiClient {
   ): Promise<unknown> {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
+      if (this.socket.readyState !== WebSocket.OPEN) {
+        reject(new Error("Local core service connection closed"));
+        return;
+      }
       this.pending.set(id, { resolve, reject });
       try {
-        this.socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }), { compress: false });
+        this.socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }), { compress: false }, (error) => {
+          if (error === undefined || error === null) return;
+          this.pending.delete(id);
+          reject(new Error("Local core service request failed"));
+        });
       } catch {
         this.pending.delete(id);
         reject(new Error("Local core service request failed"));
