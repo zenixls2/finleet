@@ -350,6 +350,12 @@ export class EventLog {
     this.onAppend?.(event);
     return event;
   }
+  appendBatch(sessionId: string, inputs: readonly NewEvent[]): void {
+    const events = inputs.map(input => makeEvent(redactText(sessionId), this.now(), redactNewEvent(input)));
+    mkdirSync(dirname(this.path), { recursive: true });
+    appendFileSync(this.path, events.map(event => `${JSON.stringify(event)}\n`).join(""), "utf8");
+    for (const event of events) this.onAppend?.(event);
+  }
   admit(input: PromptInput, validate?: AdmissionValidation): Result<DurableEvent> {
     if (!isText(input.sessionId) || !isText(input.promptId) || !isText(input.prompt) || !isDelivery(input.delivery)) return fail("ADMISSION_INVALID", "Prompt admission is invalid or exceeds the durable bound");
     if (redactCredentials(input.sessionId) !== input.sessionId || redactCredentials(input.promptId) !== input.promptId) return fail("ADMISSION_ID_INVALID", "Session and prompt IDs must be stable non-secret identifiers");

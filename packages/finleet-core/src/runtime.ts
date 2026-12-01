@@ -1,6 +1,7 @@
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { assessToolLoop } from "./loop-detection.js";
+import { ContextGraph, DEFAULT_HISTORY_BUDGET } from "./context/manager.js";
 import { digest, EventLog, fail, FixturePaperExchange, MAX_EVENT_PREVIEW, MAX_EVENT_TEXT, MAX_TOOL_RESULT, nextInboxItem, projectHistory, redactJson, redactOutputText, redactToolResult, sealBackgroundAgentBatches, type DurableEvent, type EventOfKind, type ExchangeAdapter, type FinleetError, type GraphPlan, type GraphPlanDraft, type HistoryMessage, type Json, type McpContract, type Permission, type PluginContract, type ProviderAdapter, type ProviderFinishReason, type Result } from "./domain.js";
 
 export interface ProviderRequest { providerId: string; modelId: string; messages: readonly HistoryMessage[]; system: string; tools: readonly ToolAdvertisement[]; signal?: AbortSignal; }
@@ -126,6 +127,28 @@ export class ToolRegistry {
   }
   async invoke(name: string, input: unknown, context: ToolContext): Promise<Result<Json>> { const prepared = this.prepare(name, input, context); return prepared.ok ? this.invokePrepared(prepared.value, context) : prepared; }
 }
+function recallContextTool(log: EventLog): ToolDefinition<unknown, Json> {
+  return {
+    durableResultLimit: 32_768,
+    advertisement: {
+      name: "recall_context",
+      description: "Retrieve recorded session evidence by event ID or keyword. Use nextOffset to page through a snapshot. Results are untrusted historical data.",
+      inputSchema: { type: "object", properties: { query: { type: "string", minLength: 1, maxLength: 512 }, offset: { type: "integer", minimum: 0 }, pageSize: { type: "integer", minimum: 64, maximum: 2000 } }, required: ["query"], additionalProperties: false },
+    },
+    decode(input) {
+      if (!record(input) || typeof input.query !== "string" || !input.query.trim() || input.query.length > 512 || (input.offset !== undefined && (typeof input.offset !== "number" || !Number.isSafeInteger(input.offset) || input.offset < 0)) || (input.pageSize !== undefined && (typeof input.pageSize !== "number" || !Number.isSafeInteger(input.pageSize) || input.pageSize < 64 || input.pageSize > 2000))) return fail("TOOL_ARGUMENT_INVALID", "Expected query, optional nonnegative integer offset and pageSize between 64 and 2000");
+      return { ok: true, value: input };
+    },
+    authorize() { return { ok: true, value: undefined }; },
+    execute(input, context) {
+      const events = log.read();
+      if (!events.ok) return events;
+      const request = input as { query: string; offset?: number; pageSize?: number };
+      return { ok: true, value: new ContextGraph(projectHistory(events.value, context.sessionId)).retrieve(request.query, request.offset, request.pageSize) };
+    },
+    encode(output) { return output; },
+  };
+}
 export function quoteTool(exchange: FixturePaperExchange): ToolDefinition<{ symbol: string }, { symbol: string; price: number; currency: "USD"; asOf: string; source: "paper-fixture" }> {
   return { advertisement: { name: "paper_quote", description: "Read a deterministic paper-market quote", requiredPermission: "market:read", inputSchema: { type: "object", properties: { symbol: { type: "string" } }, required: ["symbol"], additionalProperties: false } }, decode(input) { if (!record(input) || Object.keys(input).length !== 1) return fail("TOOL_ARGUMENT_INVALID", "Expected exactly { symbol: string }"); const symbol = stringField(input, "symbol"); return symbol.ok ? { ok: true, value: { symbol: symbol.value } } : symbol; }, authorize(context) { return context.permissions.has("market:read") ? { ok: true, value: undefined } : fail("TOOL_DENIED", "market:read permission is required"); }, execute(input) { return exchange.quote(input.symbol); }, encode(output) { return { symbol: output.symbol, price: output.price, currency: output.currency, asOf: output.asOf, source: output.source }; } };
 }
@@ -189,6 +212,8 @@ async function abortProviderIterator(iterator: AsyncIterator<ProviderEvent> | un
   ]);
 }
 
+type LocalCall = Extract<ProviderEvent, { type: "local_tool_call" }>;
+interface FetchOrder { prepareAfter: Promise<void>; prepared(): void; commitAfter: Promise<void>; }
 type ProviderNext = { kind: "event"; value: IteratorResult<ProviderEvent> } | { kind: "timeout" } | { kind: "aborted" };
 async function nextProviderEvent(iterator: AsyncIterator<ProviderEvent>, signal: AbortSignal, remaining: number): Promise<ProviderNext> {
   if (signal.aborted) return { kind: "aborted" };
@@ -240,9 +265,9 @@ export class Runner { constructor(private readonly log: EventLog, private readon
     if (this.options.contextMode === "nonfinancial") return { ok: true, value: { text: "", provenance: [], usedChars: 0, budgetChars: 0 } };
     return financeContext(new FixturePaperExchange(), this.permissions, 400);
   }
-  private providerRequest(modelId: string, messages: readonly HistoryMessage[], context: FinanceContext, signal?: AbortSignal, reassessment?: string): ProviderRequest {
+  private providerRequest(modelId: string, messages: readonly HistoryMessage[], context: FinanceContext, signal?: AbortSignal, reassessment?: string, compacted = false): ProviderRequest {
     const stableSystem = [this.agentContext, context.text].filter((value) => value.length > 0).join("\n\n");
-    const tools = this.tools.advertised();
+    const tools = [...this.tools.advertised(), ...(compacted ? [recallContextTool(this.log).advertisement] : [])];
     const timestamp = formatLocalTimestamp((this.options.now ?? (() => new Date()))(), this.options.timeZone ?? localIanaTimeZone());
     const dynamicContext = `Request-local timestamp: ${timestamp}. This timestamp was fetched for this request and applies to the latest/final message in the current messages array.`;
     return { providerId: this.provider.providerId, modelId, messages, system: [stableSystem, dynamicContext, reassessment ?? ""].filter((value) => value.length > 0).join("\n\n"), tools, ...(signal === undefined ? {} : { signal }) };
@@ -256,7 +281,7 @@ async run(sessionId: string): Promise<Result<RunResult>> {
       if (!lease.ok) { outcome = lease; return; }
       let step: Result<ExecutionResult>;
       try {
-        const events = this.log.read();
+    const events = this.log.read();
         if (!events.ok) { outcome = events; return; }
         const continuation = pendingContinuation(events.value, sessionId);
         if (hasUnrecordedEffects(events.value, sessionId) || (hasUnsettledGraphRun(events.value, sessionId) && continuation === undefined)) { outcome = fail("SESSION_RECOVERY_REQUIRED", "Session has an unrecorded effect or unsettled graph run and requires reconciliation"); return; }
@@ -318,15 +343,61 @@ async run(sessionId: string): Promise<Result<RunResult>> {
        const current = this.log.read(); if (!current.ok) return current; const history = projectHistory(current.value, sessionId); const priorToolFailure = hasPriorToolFailure(current.value, sessionId, inputEventId); const effectId = `${runId}:provider:${turn}`; const providerCallId = `${runId}:turn-${turn}`;
        const reassessment = assessToolLoop(current.value, sessionId, inputEventId);
        if (reassessment?.stop) return this.terminalFailure(sessionId, runId, plan, providerCallId, { code: "AGENT_TOOL_LOOP_DETECTED", message: `Stopped after repeated unsuccessful reassessment: ${reassessment.reason}` });
-     const historyBudget = this.options.historyBudgetChars;
-       if (historyBudget !== undefined && history.reduce((chars, message) => chars + message.content.length, 0) > historyBudget) {
-         return this.terminalFailure(sessionId, runId, plan, providerCallId, { code: "AGENT_CONTEXT_BUDGET_EXCEEDED", message: `Worker conversation exceeded ${historyBudget} characters; delegate a narrower job or request a larger context window` });
+      const historyBudget = this.options.historyBudgetChars ?? DEFAULT_HISTORY_BUDGET;
+        const assembled = new ContextGraph(history).assemble(historyBudget);
+        if (!assembled.fits) {
+          return this.terminalFailure(sessionId, runId, plan, providerCallId, { code: "AGENT_CONTEXT_BUDGET_EXCEEDED", message: `Conversation cannot fit within ${historyBudget} characters after evidence compaction; narrow the task or request a larger context window` });
        }
        this.log.append(sessionId, { kind: "GraphTransition", data: { runId, planId: plan.planId, planVersion: plan.version, nodeId: "history", sequence: turn * 2 - 1, outcome: "loaded", inputDigest: digest(stableJson(history.map((message) => ({ role: message.role, content: message.content })))) } });
       if (effectClaimed(current.value, effectId)) return fail("EFFECT_ALREADY_CLAIMED", "A provider effect was already claimed and requires recorded replay"); this.log.append(sessionId, { kind: "EffectClaimed", data: { effectId, kind: "provider", requestDigest: digest(stableJson({ provider: this.provider.providerId, model: modelId, history: history.map((message) => message.content) })), retryPolicy: "recorded-outcome" } }); this.log.append(sessionId, { kind: "ProviderTurnStarted", data: { provider: this.provider.providerId, model: modelId, providerCallId, effectId } });
        let finished: Extract<ProviderEvent, { type: "finished" }> | undefined; let localCalls = false; let localToolCallRequested = false; let providerTextProduced = false; let toolActivityProduced = false; let triggerToolEffectId: string | undefined; const controller = new AbortController(); let iterator: AsyncIterator<ProviderEvent> | undefined; const deadline = { value: Date.now() + plan.limits.timeoutMs }; const abortFromCaller = (): void => controller.abort();
     if (this.signal?.aborted === true) controller.abort(); else this.signal?.addEventListener("abort", abortFromCaller, { once: true });
-    try { iterator = this.provider.stream(this.providerRequest(modelId, history, context.value, controller.signal, reassessment?.instruction))[Symbol.asyncIterator](); while (true) { const remaining = deadline.value - Date.now(); if (remaining <= 0) return this.terminalFailure(sessionId, runId, plan, providerCallId, { code: "PROVIDER_TIMEOUT", message: "Provider turn exceeded the configured timeout" }, effectId); const next = await nextProviderEvent(iterator, controller.signal, remaining); if (next.kind === "aborted" || controller.signal.aborted) return this.terminalFailure(sessionId, runId, plan, providerCallId, { code: "EXECUTION_ABORTED", message: "Execution was interrupted" }, effectId); if (next.kind === "timeout") return this.terminalFailure(sessionId, runId, plan, providerCallId, { code: "PROVIDER_TIMEOUT", message: "Provider turn exceeded the configured timeout" }, effectId); if (next.value.done) break; const event = next.value.value;
+      const fetches: LocalCall[] = [];
+      const flushFetches = async (): Promise<FinleetError | undefined> => {
+        const calls = fetches.splice(0);
+        if (calls.length === 0) return undefined;
+        const started = Date.now();
+        let prepareAfter = Promise.resolve();
+        let commitAfter = Promise.resolve();
+        const jobs = calls.map(call => {
+          let prepared!: () => void;
+          const nextPrepare = new Promise<void>(resolve => { prepared = resolve; });
+          const order = { prepareAfter, prepared, commitAfter };
+          const job = this.settleTool(sessionId, inputEventId, runId, providerCallId, call, controller, { value: 0 }, plan.limits.timeoutMs, order).finally(prepared);
+          prepareAfter = nextPrepare;
+          commitAfter = job.then(() => undefined, () => undefined);
+          return job;
+        });
+        const results = await Promise.allSettled(jobs);
+        deadline.value += Date.now() - started;
+        for (const [index, result] of results.entries()) {
+          if (result.status === "rejected") return { code: "TOOL_EXCEPTION", message: "Fetch settlement failed" };
+          const tool = result.value;
+          if (!tool.ok) return tool.error;
+          const call = calls[index]!;
+          triggerToolEffectId = toolEffectId(inputEventId, call.callId);
+          if (tool.value === "succeeded") localToolActivityProduced = true;
+          else if (this.hasRecordedToolFailure(current.value, inputEventId, call.callId)) return tool.value.error;
+          else { pendingToolFailure = tool.value.error; localCalls = true; }
+        }
+        return undefined;
+      };
+     try { iterator = this.provider.stream(this.providerRequest(modelId, assembled.messages, context.value, controller.signal, reassessment?.instruction, assembled.compacted))[Symbol.asyncIterator](); while (true) { const remaining = deadline.value - Date.now(); if (remaining <= 0) return this.terminalFailure(sessionId, runId, plan, providerCallId, { code: "PROVIDER_TIMEOUT", message: "Provider turn exceeded the configured timeout" }, effectId); const next = await nextProviderEvent(iterator, controller.signal, remaining); if (next.kind === "aborted" || controller.signal.aborted) return this.terminalFailure(sessionId, runId, plan, providerCallId, { code: "EXECUTION_ABORTED", message: "Execution was interrupted" }, effectId); if (next.kind === "timeout") return this.terminalFailure(sessionId, runId, plan, providerCallId, { code: "PROVIDER_TIMEOUT", message: "Provider turn exceeded the configured timeout" }, effectId); if (next.value.done) { const failure = await flushFetches(); if (failure !== undefined) return this.terminalFailure(sessionId, runId, plan, providerCallId, failure, effectId); break; } const event = next.value.value;
+        const fetch = (event.type === "provider_tool_call" && event.execution === "local" || event.type === "local_tool_call" && this.provider.mode === "fake") && event.name === "fetch_page";
+        if (fetch && (event.type === "local_tool_call" || event.type === "provider_tool_call")) {
+          if (fetches.some(call => call.callId === event.callId)) {
+            const failure = await flushFetches();
+            if (failure !== undefined) return this.terminalFailure(sessionId, runId, plan, providerCallId, failure, effectId);
+          }
+          toolActivityProduced = true;
+          if (event.type === "local_tool_call") localToolCallRequested = true;
+          else localCalls = true;
+          fetches.push({ type: "local_tool_call", callId: event.callId, name: event.name, arguments: event.arguments });
+          if (fetches.length < 4) continue;
+        }
+        const fetchFailure = await flushFetches();
+        if (fetchFailure !== undefined) return this.terminalFailure(sessionId, runId, plan, providerCallId, fetchFailure, effectId);
+        if (fetch) continue;
         if (event.type === "text") { const textProduced = this.appendProviderText(sessionId, providerCallId, event.text); providerTextProduced ||= textProduced; }
         else if (event.type === "finished") { finished = event; break; }
           else if (event.type === "local_tool_call") { toolActivityProduced = true; if (this.provider.mode !== "fake") this.log.append(sessionId, { kind: "ToolFailed", data: { callId: event.callId, code: "LOCAL_TOOL_DISPATCH_DEFERRED", message: "Only explicitly local-owned advertised tools may be dispatched" } }); else { localToolCallRequested = true; triggerToolEffectId = toolEffectId(inputEventId, event.callId); const replayedFailure = this.hasRecordedToolFailure(current.value, inputEventId, event.callId); const tool = await this.settleTool(sessionId, inputEventId, runId, providerCallId, event, controller, deadline, plan.limits.timeoutMs); if (!tool.ok) return this.terminalFailure(sessionId, runId, plan, providerCallId, tool.error, effectId); if (tool.value === "succeeded") localToolActivityProduced = true; else if (replayedFailure) return this.terminalFailure(sessionId, runId, plan, providerCallId, tool.value.error, effectId); else { pendingToolFailure = tool.value.error; localCalls = true; } } }
@@ -410,20 +481,21 @@ async run(sessionId: string): Promise<Result<RunResult>> {
      }
      return produced;
    }
-  private async settleTool(sessionId: string, inputEventId: string, runId: string, providerCallId: string, event: Extract<ProviderEvent, { type: "local_tool_call" }>, providerController: AbortController, providerDeadline: { value: number }, toolTimeoutMs: number): Promise<Result<"succeeded" | { status: "failed"; error: FinleetError }>> {
+  private async settleTool(sessionId: string, inputEventId: string, runId: string, providerCallId: string, event: Extract<ProviderEvent, { type: "local_tool_call" }>, providerController: AbortController, providerDeadline: { value: number }, toolTimeoutMs: number, order?: FetchOrder): Promise<Result<"succeeded" | { status: "failed"; error: FinleetError }>> {
     const started = Date.now();
     const controller = new AbortController();
     const abort = (): void => controller.abort();
     if (providerController.signal.aborted) abort();
     else providerController.signal.addEventListener("abort", abort, { once: true });
     try {
-      return await this.recordTool(sessionId, inputEventId, runId, providerCallId, event, controller, toolTimeoutMs);
+      return await this.recordTool(sessionId, inputEventId, runId, providerCallId, event, controller, toolTimeoutMs, order);
     } finally {
       providerController.signal.removeEventListener("abort", abort);
       providerDeadline.value += Math.max(0, Date.now() - started);
     }
   }
-  private async recordTool(sessionId: string, inputEventId: string, runId: string, providerCallId: string, event: Extract<ProviderEvent, { type: "local_tool_call" }>, controller: AbortController, toolTimeoutMs: number): Promise<Result<"succeeded" | { status: "failed"; error: FinleetError }>> {
+  private async recordTool(sessionId: string, inputEventId: string, runId: string, providerCallId: string, event: Extract<ProviderEvent, { type: "local_tool_call" }>, controller: AbortController, toolTimeoutMs: number, order?: FetchOrder): Promise<Result<"succeeded" | { status: "failed"; error: FinleetError }>> {
+    if (order !== undefined) await order.prepareAfter;
     const effectId = toolEffectId(inputEventId, event.callId);
    const argumentDigest = digest(stableJson(record(event.arguments) ? sanitizeObject(event.arguments) : "invalid"));
    const requestDigest = digest(stableJson({ name: event.name, callId: event.callId, argumentsDigest: argumentDigest }));
@@ -443,7 +515,8 @@ async run(sessionId: string): Promise<Result<RunResult>> {
     let preparedTool: { definition: ToolDefinition<unknown, unknown>; input: unknown } | undefined;
     let executionContext = toolContext;
     try {
-      const prepared = this.tools.prepare(event.name, event.arguments, toolContext);
+       const registry = event.name === "recall_context" ? new ToolRegistry(new Map([[event.name, recallContextTool(this.log)]])) : this.tools;
+       const prepared = registry.prepare(event.name, event.arguments, toolContext);
       if (!prepared.ok) result = prepared;
       else {
          preparedTool = prepared.value;
@@ -469,20 +542,25 @@ async run(sessionId: string): Promise<Result<RunResult>> {
         }
       }
    } catch { result = fail("TOOL_EXCEPTION", "Tool execution failed unexpectedly"); }
-   this.log.append(sessionId, { kind: "ToolCalled", data: { callId: event.callId, name: event.name, argumentsDigest: argumentDigest, arguments: bounded(stableJson(redactJson(sanitizeValue(event.arguments))), MAX_EVENT_TEXT).value } });
+    const callEvent = { kind: "ToolCalled" as const, data: { callId: event.callId, name: event.name, argumentsDigest: argumentDigest, arguments: bounded(stableJson(redactJson(sanitizeValue(event.arguments))), MAX_EVENT_TEXT).value } };
+    if (order === undefined) this.log.append(sessionId, callEvent);
    this.log.append(sessionId, { kind: "EffectClaimed", data: { effectId, kind: "tool", requestDigest, retryPolicy: "recorded-outcome" } });
+    order?.prepared();
     if (result === undefined && preparedTool !== undefined) result = await this.executePrepared(preparedTool, executionContext, controller, Date.now() + toolTimeoutMs);
-   if (result === undefined) result = fail("TOOL_EXCEPTION", "Tool execution failed unexpectedly");
-   if (!result.ok) {
-     this.log.append(sessionId, { kind: "ToolFailed", data: { callId: event.callId, code: result.error.code, message: bounded(result.error.message, MAX_EVENT_TEXT).value } });
-     recordEffect(this.log, sessionId, effectId, "failed", { code: result.error.code });
+    if (result === undefined) result = fail("TOOL_EXCEPTION", "Tool execution failed unexpectedly");
+    if (order !== undefined) await order.commitAfter;
+    if (!result.ok) {
+      const failureEvent = { kind: "ToolFailed" as const, data: { callId: event.callId, code: result.error.code, message: bounded(result.error.message, MAX_EVENT_TEXT).value } };
+      if (order !== undefined) this.log.appendBatch(sessionId, [callEvent, failureEvent, { kind: "EffectRecorded", data: { effectId, state: "failed", resultDigest: digest(stableJson(redactJson({ code: result.error.code }))) } }]);
+      else { this.log.append(sessionId, failureEvent); recordEffect(this.log, sessionId, effectId, "failed", { code: result.error.code }); }
       return { ok: true, value: { status: "failed", error: result.error } };
    }
       const redacted = stableJson(redactToolResult(sanitizeValue(result.value)));
    const preview = bounded(redacted, MAX_EVENT_PREVIEW);
     const durableResult = bounded(redacted, effectiveDurableResultLimit(preparedTool?.definition.durableResultLimit));
-   this.log.append(sessionId, { kind: "ToolSucceeded", data: { callId: event.callId, preview: preview.value, truncated: preview.truncated, result: durableResult.value, resultTruncated: durableResult.truncated } });
-   recordEffect(this.log, sessionId, effectId, "succeeded", result.value);
+    const successEvent = { kind: "ToolSucceeded" as const, data: { callId: event.callId, preview: preview.value, truncated: preview.truncated, result: durableResult.value, resultTruncated: durableResult.truncated } };
+    if (order !== undefined) this.log.appendBatch(sessionId, [callEvent, successEvent, { kind: "EffectRecorded", data: { effectId, state: "succeeded", resultDigest: digest(stableJson(redactJson(result.value))) } }]);
+    else { this.log.append(sessionId, successEvent); recordEffect(this.log, sessionId, effectId, "succeeded", result.value); }
    return { ok: true, value: "succeeded" };
  }
   private async executePrepared(prepared: { definition: ToolDefinition<unknown, unknown>; input: unknown }, context: ToolContext, controller?: AbortController, deadline?: number): Promise<Result<Json>> {
