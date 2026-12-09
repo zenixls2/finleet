@@ -1392,3 +1392,50 @@ test("provider completion without visible text or a local tool fails instead of 
     }
   }
 });
+
+test("fetch batches execute concurrently and commit complete results in provider order", async () => {
+  const requests: ProviderRequest[] = [];
+  const provider: Provider = {
+    providerId: "fetch-batch", mode: "deferred",
+    async *stream(request) {
+      requests.push(request);
+      if (requests.length === 1) {
+        for (const id of ["first", "second", "third"]) yield { type: "provider_tool_call", callId: id, name: "fetch_page", arguments: { id }, execution: "local" };
+        yield { type: "finished", finishReason: "tool-calls", usage: { inputTokens: 1, outputTokens: 1 } };
+      } else {
+        yield { type: "text", text: "Done" };
+        yield { type: "finished", finishReason: "stop", usage: { inputTokens: 1, outputTokens: 1 } };
+      }
+    },
+  };
+  let active = 0;
+  let peak = 0;
+  const completed: string[] = [];
+  const fetchPage: ToolDefinition<string, string> = {
+    advertisement: { name: "fetch_page", description: "Fetch", inputSchema: {} },
+    decode: input => ({ ok: true, value: (input as { id: string }).id }),
+    authorize: () => ({ ok: true, value: undefined }),
+    async execute(id) {
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setTimeout(resolve, id === "first" ? 60 : 5));
+      active--;
+      completed.push(id);
+      return id === "second" ? fail("FETCH_FAILED", "second failed") : { ok: true, value: `body-${id}` };
+    },
+    encode: value => value,
+  };
+  const log = new EventLog(journal());
+  log.admit({ sessionId: "s", promptId: "p", prompt: "fetch pages", delivery: "queue" });
+  const result = await new Runner(log, provider, new ToolRegistry(new Map([["fetch_page", fetchPage]]))).run("s");
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(peak, 3);
+  assert.equal(completed.at(-1), "first");
+  const messages = requests[1]?.messages.filter(message => message.role === "tool");
+  assert.deepEqual(messages?.map(message => message.toolCallId), ["first", "second", "third"]);
+  assert.match(messages?.[0]?.content ?? "", /body-first/);
+  assert.match(messages?.[1]?.content ?? "", /second failed/);
+  assert.match(messages?.[2]?.content ?? "", /body-third/);
+  const events = log.read();
+  assert.equal(events.ok, true);
+  if (events.ok) assert.deepEqual(events.value.filter(event => event.kind === "ToolCalled" || event.kind === "ToolSucceeded" || event.kind === "ToolFailed").map(event => [event.kind, event.data.callId]), [["ToolCalled", "first"], ["ToolSucceeded", "first"], ["ToolCalled", "second"], ["ToolFailed", "second"], ["ToolCalled", "third"], ["ToolSucceeded", "third"]]);
+});

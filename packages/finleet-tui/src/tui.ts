@@ -819,6 +819,14 @@ export class ReadlineOutputCapture extends Writable {
     return captured;
   }
 
+  /** The frame already positions the cursor at the new input origin. */
+  public takeAnchoredPrompt(): string {
+    const captured = this.takeCaptured();
+    // Readline's refresh normally moves up from its old wrapped cursor.
+    // That relative movement would overwrite the history above our new origin.
+    return captured.replace(/^(?:\x1b\[\d+A)+(?=\x1b\[1G)/, "");
+  }
+
   public clearLine(direction: -1 | 0 | 1, callback?: () => void): boolean {
     const sequence = direction < 0 ? "\x1b[1K" : direction > 0 ? "\x1b[0K" : "\x1b[2K";
     this.captured += sequence;
@@ -1109,8 +1117,47 @@ const renderInlineMarkdown = (text: string): string => {
   return renderInlineMarkdownProtected(protectLatexSegments(neutralizeControls(text), math), math);
 };
 
+const markdownTableCells = (line: string): string[] | undefined => {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return undefined;
+  const cells = trimmed.split(/(?<!\\)\|/).map(cell => cell.trim().replace(/\\\|/g, "|"));
+  if (trimmed.startsWith("|")) cells.shift();
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) cells.pop();
+  return cells.length > 0 ? cells : undefined;
+};
+
+const renderMarkdownTable = (rows: readonly string[][], alignment: readonly string[], width: number): string[] => {
+  const columns = alignment.length;
+  const rendered = rows.map(row => alignment.map((_, index) => renderInlineMarkdown(row[index] ?? "")));
+  const sizes = alignment.map((_, index) => rendered.reduce((largest, row) => Math.max(largest, Math.min(width, visibleWidth(row[index] ?? ""))), 2));
+  const available = width - columns * 3 - 1;
+  if (available < columns * 2) return rendered.flatMap(row => row.map((cell, index) => `${index + 1}. ${cell}`));
+  while (sizes.reduce((sum, size) => sum + size, 0) > available) {
+    const largest = sizes.indexOf(Math.max(...sizes));
+    sizes[largest] = sizes[largest]! - 1;
+  }
+  const border = (left: string, middle: string, right: string): string => left + sizes.map(size => "─".repeat(size + 2)).join(middle) + right;
+  const output = [border("┌", "┬", "┐")];
+  for (const [rowIndex, row] of rendered.entries()) {
+    const cells = row.map((cell, index) => wrapAnsiLine(cell, sizes[index]!));
+    const height = Math.max(...cells.map(cell => cell.length));
+    for (let line = 0; line < height; line++) {
+      output.push("│" + cells.map((cell, index) => {
+        const text = cell[line] ?? "";
+        const padding = Math.max(0, sizes[index]! - visibleWidth(text));
+        const rule = alignment[index]!;
+        const left = rule.endsWith(":") ? rule.startsWith(":") ? Math.floor(padding / 2) : padding : 0;
+        return ` ${" ".repeat(left)}${text}${ansi.reset}${" ".repeat(padding - left)} `;
+      }).join("│") + "│");
+    }
+    if (rowIndex === 0) output.push(border("├", "┼", "┤"));
+  }
+  output.push(border("└", "┴", "┘"));
+  return output;
+};
+
 /** Render a deliberately small Markdown subset without allowing model terminal controls. */
-export const renderMarkdown = (text: string): string => {
+export const renderMarkdown = (text: string, width = terminalWidth()): string => {
   const output: string[] = [];
   let fenced = false;
   let normalLines: string[] = [];
@@ -1132,7 +1179,9 @@ export const renderMarkdown = (text: string): string => {
     }
     normalLines = [];
   };
-  for (const line of neutralizeControls(text).split("\n")) {
+  const lines = neutralizeControls(text).split("\n");
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]!;
     if (/^\s*```/.test(line)) {
       flushNormal();
       fenced = !fenced;
@@ -1141,6 +1190,21 @@ export const renderMarkdown = (text: string): string => {
     }
     if (fenced) {
       output.push(line);
+      continue;
+    }
+    const header = markdownTableCells(line);
+    const alignment = markdownTableCells(lines[index + 1] ?? "");
+    if (header !== undefined && alignment !== undefined && header.length === alignment.length && alignment.every(cell => /^:?-{3,}:?$/.test(cell))) {
+      flushNormal();
+      const rows = [header];
+      index++;
+      while (index + 1 < lines.length) {
+        const row = markdownTableCells(lines[index + 1]!);
+        if (row === undefined || row.length !== header.length) break;
+        rows.push(row);
+        index++;
+      }
+      output.push(...renderMarkdownTable(rows, alignment, width));
       continue;
     }
     normalLines.push(line);
@@ -1382,38 +1446,29 @@ const assistantPlaceholder = (status: PromptBoardStatus, continuing: boolean): s
 };
 
 export const promptBoards = (events: readonly DurableEvent[], sessionId: string): readonly PromptBoard[] => {
-  const boards: PromptBoard[] = [];
-  const byAdmission = new Map<string, PromptBoard>();
-  const byRun = new Map<string, PromptBoard>();
-  const byProviderCall = new Map<string, PromptBoard>();
-  const byToolCall = new Map<string, PromptBoard>();
-  const byEffect = new Map<string, PromptBoard>();
-  let active: PromptBoard | undefined;
+  type BuildingBoard = Omit<PromptBoard, "events"> & { events: DurableEvent[] };
+  const boards: BuildingBoard[] = [];
+  const byPrompt = new Map<string, BuildingBoard>();
+  const byAdmission = new Map<string, BuildingBoard>();
+  const byRun = new Map<string, BuildingBoard>();
+  const byProviderCall = new Map<string, BuildingBoard>();
+  const byToolCall = new Map<string, BuildingBoard>();
+  const byEffect = new Map<string, BuildingBoard>();
+  let active: BuildingBoard | undefined;
   const callbackRunId = (callbackId: string): string => `callback-${digest(`${sessionId}:${callbackId}`).slice(0, 16)}`;
   const providerRoot = (providerCallId: string): string => providerCallId.split(":turn-", 1)[0] ?? "";
-  const addEvent = (board: PromptBoard, event: DurableEvent): void => {
-    const index = boards.indexOf(board);
-    if (index < 0) return;
-    const next = { ...board, events: [...board.events, event], assistant: event.kind === "ProviderText" ? event.data.text : board.assistant };
-    boards[index] = next;
-    byAdmission.forEach((candidate, key) => { if (candidate === board) byAdmission.set(key, next); });
-    byRun.forEach((candidate, key) => { if (candidate === board) byRun.set(key, next); });
-    byProviderCall.forEach((candidate, key) => { if (candidate === board) byProviderCall.set(key, next); });
-    byToolCall.forEach((candidate, key) => { if (candidate === board) byToolCall.set(key, next); });
-    byEffect.forEach((candidate, key) => { if (candidate === board) byEffect.set(key, next); });
-    active = active === board ? next : active;
-  };
-  const boardForRunId = (runId: string): PromptBoard | undefined => byRun.get(runId) ?? boards.find((board) => board.events.some((event) => event.kind === "GraphRunStarted" && event.data.runId === runId));
+  const boardForRunId = (runId: string): BuildingBoard | undefined => byRun.get(runId) ?? boards.find((board) => board.events.some((event) => event.kind === "GraphRunStarted" && event.data.runId === runId));
   for (const event of events) {
     if (event.sessionId !== sessionId) continue;
     if (event.kind === "PromptAdmitted") {
-      const board: PromptBoard = { promptId: event.data.promptId, prompt: event.data.prompt, events: [], assistant: "" };
+      const board: BuildingBoard = { promptId: event.data.promptId, prompt: event.data.prompt, events: [], assistant: "" };
       boards.push(board);
+      byPrompt.set(board.promptId, board);
       byAdmission.set(event.id, board);
       active = board;
       continue;
     }
-    let board: PromptBoard | undefined;
+    let board: BuildingBoard | undefined;
     if (event.kind === "GraphRunStarted") {
       board = byAdmission.get(event.data.inputEventId);
       if (board !== undefined) byRun.set(event.data.runId, board);
@@ -1452,24 +1507,12 @@ export const promptBoards = (events: readonly DurableEvent[], sessionId: string)
     } else if (event.kind === "EffectRecorded") {
       board = byEffect.get(event.data.effectId) ?? active;
     } else if (event.kind === "InputPromoted") {
-      board = boards.find((candidate) => candidate.promptId === event.data.promptId);
+      board = byPrompt.get(event.data.promptId);
       active = board ?? active;
     }
     if (board !== undefined) {
-      if (event.kind === "ProviderText") {
-        const index = boards.indexOf(board);
-        const current = index < 0 ? undefined : boards[index];
-        if (current !== undefined) {
-          const next: PromptBoard = { ...current, assistant: current.assistant + event.data.text };
-          boards[index] = next;
-          byAdmission.forEach((candidate, key) => { if (candidate === board) byAdmission.set(key, next); });
-          byRun.forEach((candidate, key) => { if (candidate === board) byRun.set(key, next); });
-          byProviderCall.forEach((candidate, key) => { if (candidate === board) byProviderCall.set(key, next); });
-          byToolCall.forEach((candidate, key) => { if (candidate === board) byToolCall.set(key, next); });
-          byEffect.forEach((candidate, key) => { if (candidate === board) byEffect.set(key, next); });
-          active = active === board ? next : active;
-        }
-      } else if (eventLabel(event) !== undefined) addEvent(board, event);
+      if (event.kind === "ProviderText") board.assistant += event.data.text;
+      else if (eventLabel(event) !== undefined) board.events.push(event);
     }
   }
   return boards;
@@ -1749,7 +1792,15 @@ const detailsEvents = (flow: HarnessDisplayItem, events: readonly DurableEvent[]
   return call === undefined ? (bash === undefined ? events : [bash]) : result === undefined ? [call] : [call, result];
 };
 
+const chartDescriptors = new WeakMap<DurableEvent, ChartDescriptor | undefined>();
 const chartDescriptorForToolEvent = (event: DurableEvent): ChartDescriptor | undefined => {
+  if (chartDescriptors.has(event)) return chartDescriptors.get(event);
+  const result = decodeChartDescriptor(event);
+  chartDescriptors.set(event, result);
+  return result;
+};
+
+const decodeChartDescriptor = (event: DurableEvent): ChartDescriptor | undefined => {
   if (event.kind !== "ToolSucceeded" || event.data.result === undefined || event.data.resultTruncated === true) return undefined;
   try {
     const parsed: unknown = JSON.parse(event.data.result);
@@ -1802,7 +1853,7 @@ export const renderHarnessPanel = (events: readonly DurableEvent[], state: TuiIn
 
 export const renderAssistantCanvas = (body: string, width = terminalWidth(), status: PromptBoardStatus = "completed", continuing = false): string => {
   width = terminalWidth(width);
-  const content = wrapText(renderMarkdown(body || assistantPlaceholder(status, continuing)), Math.max(1, width - 4));
+  const content = wrapText(renderMarkdown(body || assistantPlaceholder(status, continuing), Math.max(1, width - 4)), Math.max(1, width - 4));
   return [panelTop("AGENT // ASSISTANT", width, ansi.cyan), ...content.map((line) => panelLine(line, width, ansi.cyan)), panelBottom(width, ansi.cyan)].join("\n");
 };
 
@@ -1833,7 +1884,7 @@ const renderAssistantParts = (body: string, events: readonly DurableEvent[], wid
     return chart === undefined ? [] : chart.split("\n");
   });
   const visibleBody = charts.length > 0 && chartPlaceholder.test(body.trim()) ? "" : body;
-  const content = visibleBody.length > 0 ? renderMarkdown(visibleBody) : charts.length > 0 ? "" : renderMarkdown(assistantPlaceholder(status, continuing));
+  const content = visibleBody.length > 0 ? renderMarkdown(visibleBody, Math.max(1, width - 4)) : charts.length > 0 ? "" : renderMarkdown(assistantPlaceholder(status, continuing));
   const contentLines = content.length === 0 ? [] : content.split("\n");
   const panel = renderPanelLines([...contentLines, ...charts], width, ansi.cyan, 2);
   return {
@@ -1951,41 +2002,87 @@ export interface RenderedPromptHistory {
   maxScrollOffset: number;
 }
 
-export const renderPromptHistory = (boards: readonly PromptBoard[], state: TuiInteractionState, width = terminalWidth(), viewportRows = 24, headerRows = 0, feedMode: TuiFeedMode = "raw"): RenderedPromptHistory => {
-  width = terminalWidth(width);
-  const bodyLines: string[] = [];
-  const bodySelectableRows: SelectableRow[] = [];
-  const bodyLineOwners: Array<string | undefined> = [];
-  const bodyHits: HarnessHitBox[] = [];
-  const bodyLinks: TerminalLinkHitBox[] = [];
-  for (const [index, board] of boards.entries()) {
-    const rendered = renderPromptBoard(board, state, width, index, feedMode);
-    const startRow = bodyLines.length + 1;
-    bodyLines.push(...rendered.text.split("\n"));
-    bodySelectableRows.push(...rendered.selectableRows);
-    bodyLineOwners.push(...rendered.lineOwners);
-    bodyHits.push(...rendered.hitBoxes.map((box) => ({ ...box, top: box.top + startRow - 1, bottom: box.bottom + startRow - 1 })));
-    bodyLinks.push(...rendered.linkBoxes.map((box) => ({ ...box, row: box.row + startRow - 1 })));
+type BoardLayout = ReturnType<typeof renderPromptBoard> & { board: PromptBoard; lines: string[]; start: number; chartEvents: DurableEvent[]; latex: ReturnType<typeof nativeLatexGraphicCandidates> };
+
+export class PromptHistoryLayout {
+  private boards?: readonly PromptBoard[];
+  private expanded?: ReadonlySet<string>;
+  private width = 0;
+  private feedMode?: TuiFeedMode;
+  private entries: BoardLayout[] = [];
+  totalRows = 0;
+
+  update(boards: readonly PromptBoard[], state: TuiInteractionState, width: number, feedMode: TuiFeedMode): void {
+    width = terminalWidth(width);
+    if (this.boards === boards && this.expanded === state.expanded && this.width === width && this.feedMode === feedMode) return;
+    const compatible = this.width === width && this.feedMode === feedMode && this.expanded === state.expanded;
+    const previous = new Map(compatible ? this.entries.map(entry => [entry.board.promptId, entry]) : []);
+    let start = 0;
+    this.entries = boards.map((board, index) => {
+      const cached = previous.get(board.promptId);
+      const unchanged = cached !== undefined && cached.board.prompt === board.prompt && cached.board.assistant === board.assistant && cached.board.events.length === board.events.length && cached.board.events.every((event, i) => event === board.events[i]);
+      const rendered = unchanged ? cached : renderPromptBoard(board, state, width, index, feedMode);
+      const lines = unchanged ? cached.lines : rendered.text.split("\n");
+      const chartEvents = unchanged ? cached.chartEvents : board.events.filter(event => chartDescriptorForToolEvent(event) !== undefined);
+      const latex = unchanged ? cached.latex : nativeLatexGraphicCandidates(board.assistant);
+      const entry = { ...rendered, board, lines, start, chartEvents, latex };
+      start += lines.length;
+      return entry;
+    });
+    this.totalRows = start;
+    this.boards = boards;
+    this.expanded = state.expanded;
+    this.width = width;
+    this.feedMode = feedMode;
   }
-  const safeViewport = Math.max(1, Math.floor(viewportRows));
-  const maxScrollOffset = Math.max(0, bodyLines.length - safeViewport);
-  const offset = Math.min(maxScrollOffset, Math.max(0, state.scrollOffset));
-  const visibleRows = bodyLines.slice(offset, offset + safeViewport);
-  const visibleSelectableRows = bodySelectableRows.slice(offset, offset + safeViewport);
-  const visibleLineOwners = bodyLineOwners.slice(offset, offset + safeViewport);
-  const firstVisibleRow = headerRows + 1;
-  const lastVisibleRow = headerRows + visibleRows.length;
-  const visibleHits = bodyHits.flatMap((box) => {
-    if (box.bottom < offset + 1 || box.top > offset + visibleRows.length) return [];
-    return [{
-      ...box,
-      top: Math.max(firstVisibleRow, box.top - offset + headerRows),
-      bottom: Math.min(lastVisibleRow, box.bottom - offset + headerRows),
-    }];
-  });
-  const visibleLinks = bodyLinks.flatMap((box) => box.row < offset + 1 || box.row > offset + visibleRows.length ? [] : [{ ...box, row: box.row - offset + headerRows }]);
-  const renderedRows = visibleRows.map((line, index) => state.selection === undefined ? line : renderSelectedLine(line, state.selection, firstVisibleRow + index, visibleSelectableRows[index] ?? false));
-  return { text: renderedRows.join("\n"), lines: visibleRows, selectableRows: visibleSelectableRows, lineOwners: visibleLineOwners, hitBoxes: visibleHits, linkBoxes: visibleLinks, totalRows: bodyLines.length, maxScrollOffset };
+
+  private visible(state: TuiInteractionState, viewportRows: number) {
+    const rows = Math.max(1, Math.floor(viewportRows));
+    const offset = Math.min(Math.max(0, this.totalRows - rows), Math.max(0, state.scrollOffset));
+    let low = 0;
+    let high = this.entries.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      const entry = this.entries[mid]!;
+      if (entry.start + entry.lines.length <= offset) low = mid + 1;
+      else high = mid;
+    }
+    const entries: BoardLayout[] = [];
+    for (let i = low; i < this.entries.length && this.entries[i]!.start < offset + rows; i++) entries.push(this.entries[i]!);
+    return { offset, end: offset + rows, entries };
+  }
+
+  visibleGraphics(state: TuiInteractionState, viewportRows: number) {
+    const { entries } = this.visible(state, viewportRows);
+    return { chartEvents: entries.flatMap(entry => entry.chartEvents), segments: entries.flatMap(entry => entry.latex.map(segment => ({ ...segment, promptId: entry.board.promptId }))) };
+  }
+
+  render(state: TuiInteractionState, viewportRows: number, headerRows: number): RenderedPromptHistory {
+    const { offset, end, entries } = this.visible(state, viewportRows);
+    const lines: string[] = [];
+    const selectableRows: SelectableRow[] = [];
+    const lineOwners: (string | undefined)[] = [];
+    const hitBoxes: HarnessHitBox[] = [];
+    const linkBoxes: TerminalLinkHitBox[] = [];
+    for (const entry of entries) {
+      const from = Math.max(0, offset - entry.start);
+      const to = Math.min(entry.lines.length, end - entry.start);
+      lines.push(...entry.lines.slice(from, to));
+      selectableRows.push(...entry.selectableRows.slice(from, to));
+      lineOwners.push(...entry.lineOwners.slice(from, to));
+      const shift = entry.start - offset + headerRows;
+      for (const box of entry.hitBoxes) if (box.bottom > from && box.top <= to) hitBoxes.push({ ...box, top: Math.max(from + 1, box.top) + shift, bottom: Math.min(to, box.bottom) + shift });
+      for (const box of entry.linkBoxes) if (box.row > from && box.row <= to) linkBoxes.push({ ...box, row: box.row + shift });
+    }
+    const text = lines.map((line, index) => state.selection === undefined ? line : renderSelectedLine(line, state.selection, headerRows + 1 + index, selectableRows[index] ?? false)).join("\n");
+    return { text, lines, selectableRows, lineOwners, hitBoxes, linkBoxes, totalRows: this.totalRows, maxScrollOffset: Math.max(0, this.totalRows - Math.max(1, Math.floor(viewportRows))) };
+  }
+}
+
+export const renderPromptHistory = (boards: readonly PromptBoard[], state: TuiInteractionState, width = terminalWidth(), viewportRows = 24, headerRows = 0, feedMode: TuiFeedMode = "raw"): RenderedPromptHistory => {
+  const layout = new PromptHistoryLayout();
+  layout.update(boards, state, width, feedMode);
+  return layout.render(state, viewportRows, headerRows);
 };
 
 const canvasLine = (content: string, width: number): string => {
@@ -2679,6 +2776,9 @@ export async function startTuiWithTerminal(
   readline.setPrompt(activeInputPrompt());
   let interaction = createTuiInteractionState();
    let boards: readonly PromptBoard[] = [];
+   const historyLayout = new PromptHistoryLayout();
+   let usageCache: { events: readonly DurableEvent[]; window: number; usage: TuiTokenUsage } | undefined;
+   let previousTextFrame: { width: number; lines: readonly string[]; inputRow: number; inputRows: number } | undefined;
     let sessionEvents: readonly DurableEvent[] = [];
   const sessionEventCache: SessionEventCache = new Map();
   let sessionSwitchGeneration = 0;
@@ -2790,18 +2890,18 @@ export async function startTuiWithTerminal(
          : [];
       const requestedInputRows = pendingPermission !== undefined ? 0 : inputAreaLines(readline.line, width);
       const imageRows = visibleImageRows();
-      const usage = summarizeTokenUsage(sessionEvents, settings.contextWindow);
+      if (usageCache?.events !== sessionEvents || usageCache.window !== settings.contextWindow) usageCache = { events: sessionEvents, window: settings.contextWindow, usage: summarizeTokenUsage(sessionEvents, settings.contextWindow) };
+       const usage = usageCache.usage;
       const statusBar = renderStatusBar(dependencies.workingDirectory ?? process.cwd(), usage, width);
         const activity = selectActivityFeedback(thinkingStatus, transientNotice, chartHoverTarget, width);
        const footer = [panelLine(singleLineText(activity), width, ansi.amber, ansi.detailsBackground), statusBar];
       const { inputRows, viewportRows } = layoutRows(screenRows, header.length, promptLines.length, requestedInputRows, imageRows, footer.length);
     const historyHeaderRows = header.length + promptLines.length;
-  lastHistory = renderPromptHistory(boards, interaction, width, viewportRows, historyHeaderRows, feedMode);
-      const navigation = reconcileHistoryNavigation(interaction, historyMode, lastHistory.totalRows, viewportRows);
-      if (navigation.state.scrollOffset !== interaction.scrollOffset) {
-        interaction = navigation.state;
-  lastHistory = renderPromptHistory(boards, interaction, width, viewportRows, historyHeaderRows, feedMode);
-      } else interaction = navigation.state;
+  historyLayout.update(boards, interaction, width, feedMode);
+      const navigation = reconcileHistoryNavigation(interaction, historyMode, historyLayout.totalRows, viewportRows);
+      interaction = navigation.state;
+      lastHistory = historyLayout.render(interaction, viewportRows, historyHeaderRows);
+      const visibleGraphics = historyLayout.visibleGraphics(interaction, viewportRows);
     lastHitBoxes = lastHistory.hitBoxes;
     lastLinkBoxes = lastHistory.linkBoxes;
     firstSelectableRow = header.length + 1;
@@ -2815,7 +2915,7 @@ export async function startTuiWithTerminal(
        const historyLines = overlayLines === undefined ? lastHistory.text.length === 0 ? [] : lastHistory.text.split("\n") : [...overlayLines];
        const plainLines = lastHistory.lines.map((line) => line.replace(ansiSequence, ""));
        lastChartHitBoxes = overlayLines === undefined && copyNotice === undefined && pendingPermission === undefined
-         ? deriveChartHitBoxes(lastHistory.lines, boards.flatMap((board) => board.events), width, historyHeaderRows, screenRows)
+         ? deriveChartHitBoxes(lastHistory.lines, visibleGraphics.chartEvents, width, historyHeaderRows, screenRows)
          : [];
         chartHoverTarget = reconcileChartHoverAtPointer(chartHoverTarget, lastPointerPosition, lastChartHitBoxes).target;
         footer[0] = panelLine(singleLineText(selectActivityFeedback(thinkingStatus, transientNotice, chartHoverTarget, width)), width, ansi.amber, ansi.detailsBackground);
@@ -2873,7 +2973,7 @@ export async function startTuiWithTerminal(
                       }
                     });
                  };
-                  const segments = boards.flatMap((board) => nativeLatexGraphicCandidates(board.assistant).map(({ segment, occurrence, fallback, linePrefix, lineSuffix, uniqueContext }) => ({ segment, promptId: board.promptId, occurrence, fallback, linePrefix, lineSuffix, uniqueContext })));
+                  const segments = visibleGraphics.segments;
       const visibleSegments = visibleLatexFallbackSurfaces(segments.flatMap((segment) => !segment.uniqueContext ? [] : [{ value: segment, fallback: segment.fallback, linePrefix: segment.linePrefix, lineSuffix: segment.lineSuffix, requireUnique: true, owner: segment.promptId }]), plainLines, 8, lastHistory.lineOwners);
                  for (const { value: { segment, promptId, occurrence }, fallback, surface } of visibleSegments) {
                     const column = surface.cellColumns[0] ?? 1;
@@ -2892,7 +2992,7 @@ export async function startTuiWithTerminal(
              }
                if (nativeGraphicsAllowed) {
                let chartSearchRow = 0;
-               const chartEvents = boards.flatMap((board) => board.events);
+               const chartEvents = visibleGraphics.chartEvents;
                for (const event of chartEvents) {
                  const chart = chartDescriptorForToolEvent(event);
                  const surface = chartForToolEvent(event, width);
@@ -2939,7 +3039,14 @@ export async function startTuiWithTerminal(
             }
               frame += reconcileKittyPlacementsBeforePaint(activeKittyPlacements, imageProtocol, graphicPlacementFrame);
              const paintedScreenLines = screenLines.map((line) => canvasLine(line, width));
-           frame += `\x1b[2J\x1b[H${paintedScreenLines.join("\n")}`;
+            const textOnly = graphicPlacementFrame.length === 0 && preview === undefined && frame === (pendingPermission !== undefined ? "\x1b[?25l" : "\x1b[?25h");
+            if (textOnly && previousTextFrame?.width === width && previousTextFrame.lines.length === paintedScreenLines.length) {
+              for (const [index, line] of paintedScreenLines.entries()) {
+                const previousInput = index >= previousTextFrame.inputRow - 1 && index < previousTextFrame.inputRow - 1 + previousTextFrame.inputRows;
+                if (previousInput || line !== previousTextFrame.lines[index]) frame += `\x1b[${index + 1};1H\x1b[2K${line}`;
+              }
+            } else frame += `\x1b[2J\x1b[H${paintedScreenLines.join("\n")}`;
+            previousTextFrame = textOnly ? { width, lines: paintedScreenLines, inputRow, inputRows } : undefined;
            if (inputRows > 0) frame += `\x1b[${inputRow};1H\x1b[2K${canvasLine("", width)}\x1b[${inputRow};1H`;
             if (preview !== undefined && imageRows > 0 && (imageProtocol !== "kitty" || preview.kittyData === undefined)) {
               const imageRegionRow = imagePreviewStartRow(header.length, renderedPromptLines.length, historyLines.length);
@@ -2954,7 +3061,7 @@ export async function startTuiWithTerminal(
              else if (inputRows > 0) frame += `\x1b[${inputRow};1H`;
            readlineOutput.discardCaptured();
             if (inputRows > 0 && hasSupportedTerminalWidth(stdout.columns)) readline.prompt(true);
-            const composedFrame = composeReadlineFrame(frame, readlineOutput.takeCaptured(), footerFrame(footer, screenRows, width));
+             const composedFrame = composeReadlineFrame(frame, readlineOutput.takeAnchoredPrompt(), footerFrame(footer, screenRows, width));
             writeTerminalFrame((text) => stdout.write(text), [imageProtocol === "iterm2" ? synchronizedTerminalFrame(composedFrame) : composedFrame]);
      };
     const frameScheduler = createFrameScheduler(() => {
@@ -2979,6 +3086,11 @@ export async function startTuiWithTerminal(
      const updateThinking = (status: string | undefined, active: boolean): void => {
        thinkingStatus = status;
        thinkingActive = active;
+       if (previousTextFrame !== undefined) {
+         const lines = [...previousTextFrame.lines];
+         lines[lines.length - TUI_FOOTER_ROWS] = "";
+         previousTextFrame = { ...previousTextFrame, lines };
+       }
        if (tuiActive) stdout.write(activityFooterFrame(selectActivityFeedback(thinkingStatus, transientNotice, chartHoverTarget, terminalWidth()), active, Math.max(1, Math.floor(stdout.rows ?? 24)), terminalWidth()));
      };
      const localSubmissionPending = (targetSessionId: string): boolean => (localSubmissionIds.get(targetSessionId)?.size ?? 0) > 0;
@@ -3664,7 +3776,9 @@ export async function startTuiWithTerminal(
           sessionSubmissions.add(promptId);
           localSubmissionIds.set(submissionSessionId, sessionSubmissions);
            consolePrompt = prompt;
-          consolePromptId = promptId;
+           consolePromptId = promptId;
+           // A submitted input becomes history; repaint its former terminal footprint.
+           previousTextFrame = undefined;
         imageRenderGeneration += 1;
         if (shouldArchiveImagePreview(imagePreviewPath)) imageArchived = true;
          browsingArchivedImage = false;

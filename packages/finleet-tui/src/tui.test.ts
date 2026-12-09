@@ -8,6 +8,7 @@ import { createInterface } from "node:readline/promises";
 import { PassThrough } from "node:stream";
 import { Jimp } from "jimp";
 import { activityFooterFrame, applyGraphicFallbackMasks, boundImageRows, cancelSelectionOnClick, clampHistoryScrollOffset, clipboardCommands, composeReadlineFrame, consumePermissionRelease, consumeTerminalCellPixelResponses, containsInterrupt, containsQuitSubmission, createDeferredImagePainter, createFrameScheduler, createPermissionSessionCache, createTuiInteractionState, expandHomePath, extractSelection, extractTerminalLinks, findChartSurfacePlacement, footerFrame, hasSupportedTerminalWidth, harnessFlows, harnessGroups, hitTestHarnessRow, hitTestTerminalLink, imagePreviewContentRow, imagePreviewLines, imagePreviewStartRow, inputAreaLines, inputHistoryDirection, kittyChartPlacementKey, kittyPreviewPlacementKey, latexFallbackMasks, reconcileKittyPlacements, mergeDurableEvents, navigateInputHistory, nativeImageData, nativeImageGeometry, normalizeSelection, offsetPermissionButtons, openTerminalLink, parseMouseClick, parseMouseEvents, parseMouseRow, parseMouseWheel, parsePermissionSuggestion, parseTerminalCellPixelSize, permissionDecisionForKey, permissionHitTest, permissionInputTokens, permissionMouseChoice, prepareMouseInput, pinFooter, pinFooters, promptBoards, ReadlineOutputCapture, reconcileHiddenImageScrollOffset, renderAssistantCanvas, renderConsolePrompt, renderCopyPopup, renderHarnessPanel, renderMarkdown, renderPermissionCard, renderPromptBoard, renderPromptHistory, renderSettings, renderStatusBar, renderThinkingEffort, restoreLatexSources, safeHttpUrl, scrollHarness, scrollHistory, scrollHistoryOnWheel, sessionInputHistory, shouldArchiveImagePreview, shouldFollowHarnessThinking, shouldNavigateInputHistory, shouldQueueMouseAfterSubmittedLine, shouldShowImagePreview, shouldRenderSubmittedPrompt, shutdownTerminalFrame, splitMouseInput, splitMouseInputAfterSubmittedLine, splitReadlineInput, stripMouseSequences, summarizeTokenUsage, synchronizedTerminalFrame, terminalCellWidth, terminalWidth, thinkingFrame, toggleHarnessFlow, tuiPalette, visibleHarnessItems, visibleImagePreviewRows, visiblePermissionButtons, writeClipboardText, writeTerminalFrame, commitPermissionBeforeBufferedInput, chartFallbackMasks, findLatexFallbackSurface, visibleLatexFallbackSurfaces } from "./tui.js";
+import { PromptHistoryLayout } from "./tui.js";
 import { digest, MAX_TOOL_RESULT, type DurableEvent, type PermissionRequest } from "finleet-core";
 import { activateAgentPanelButton, cacheSessionEvent, dispatchHistoryWheel, hitTestAgentPanelButton, isCurrentSessionSwitch, mergeSessionEventCache, navigateHistory, offsetAgentPanelButtons, reconcileHistoryNavigation, renderAgentsPanel, sessionEventsFromCache, shouldHandleMouseDuringExecution, visibleAgentPanelButtons } from "./tui.js";
 import { activateOverlayButton, clipOverlayRender, hitTestOverlayButton, offsetOverlayButtons, renderHelp, routeBareEscape, visibleOverlayButtons } from "./tui.js";
@@ -1126,6 +1127,26 @@ test("readline integration captures prompt repaint across wrapping and resize", 
   assert.equal(output.columns, 32);
   assert.ok(committed.indexOf(resizedRepaint) >= "full frame".length);
   assert.ok(committed.endsWith("\x1b[u"));
+  readline.close();
+  input.end();
+  output.end();
+});
+
+test("anchored readline repaint cannot move above the new input row after wrapping", () => {
+  const input = new PassThrough();
+  const output = new ReadlineOutputCapture({ columns: 24, rows: 12, isTTY: true });
+  const readline = createInterface({ input, output, terminal: true, historySize: 0 });
+  readline.setPrompt("USER > ");
+  readline.write("abcdefghijklmnopqrstuvwxyz");
+  output.discardCaptured();
+  readline.prompt(true);
+  assert.match(output.takeCaptured(), /^\x1b\[\d+A\x1b\[1G/);
+  readline.prompt(true);
+  assert.match(output.takeAnchoredPrompt(), /^\x1b\[1G\x1b\[0JUSER > /);
+  readline.write(null, { name: "return" });
+  output.discardCaptured();
+  readline.prompt(true);
+  assert.match(output.takeAnchoredPrompt(), /^\x1b\[1G\x1b\[0JUSER > /);
   readline.close();
   input.end();
   output.end();
@@ -2707,4 +2728,30 @@ test("wrapping uses terminal cells and does not split a wide glyph", () => {
   const rendered = renderAssistantCanvas("界界界", 20);
   const visible = rendered.replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]/g, "");
   for (const line of visible.split("\n")) assert.ok(terminalCellWidth(line) <= 20, line);
+});
+
+
+test("Markdown tables align terminal cells and wrap long values within the panel", () => {
+  const markdown = "| Name | Value |\n| :--- | ---: |\n| 東京 | 12 |\n| **Apple** | 3 |";
+  const plain = renderMarkdown(markdown, 30).replace(/\x1b\[[0-9;]*m/g, "");
+  assert.equal(plain, "┌───────┬───────┐\n│ Name  │ Value │\n├───────┼───────┤\n│ 東京  │    12 │\n│ Apple │     3 │\n└───────┴───────┘");
+  const wrapped = renderMarkdown("| Name | Notes |\n| --- | --- |\n| 東京 | A much longer value |", 16);
+  assert.ok(wrapped.split("\n").every(line => terminalCellWidth(line) <= 16));
+  assert.match(renderMarkdown("```markdown\n" + markdown + "\n```"), /\| :--- \| ---: \|/);
+});
+
+test("cached history viewport matches fresh layout across scroll, updates and resize", () => {
+  const boards = Array.from({ length: 12 }, (_, index) => ({ promptId: `board-${index}`, prompt: `Question ${index}`, assistant: `**Answer ${index}** [source](https://example.com)\n`.repeat(5), events: [] }));
+  const layout = new PromptHistoryLayout();
+  const state = createTuiInteractionState();
+  layout.update(boards, state, 80, "raw");
+  for (const offset of [0, 1, 12, 35, 90, 1000]) {
+    const scrolling = { ...state, scrollOffset: offset };
+    layout.update(boards, scrolling, 80, "raw");
+    assert.deepEqual(layout.render(scrolling, 15, 3), renderPromptHistory(boards, scrolling, 80, 15, 3));
+  }
+  const updated = [...boards.slice(0, -1), { ...boards.at(-1)!, assistant: "Updated answer" }];
+  layout.update(updated, state, 60, "clean");
+  const bottom = { ...state, scrollOffset: 1000 };
+  assert.deepEqual(layout.render(bottom, 15, 3), renderPromptHistory(updated, bottom, 60, 15, 3, "clean"));
 });
